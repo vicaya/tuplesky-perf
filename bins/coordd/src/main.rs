@@ -1483,6 +1483,7 @@ fn main() -> ExitCode {
     let mut domain = if config.journal.replays_projection() {
         let voters = || placed.membership.voters().map(|v| v.node);
         let turn = voters().position(|v| v == placed.replica).unwrap_or(0);
+        let turn = if std::env::var_os("COORD_POC_NOTURN").is_some() { 0 } else { turn };
         domain.with_durable_projection_every(
             std::time::Duration::from_millis(config.journal.projection_durable_ms),
             (turn as u32, voters().count() as u32),

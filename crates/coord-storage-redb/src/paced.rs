@@ -32,6 +32,8 @@ use redb::{BackendError, StorageBackend};
 /// waits a millisecond or two on a disk of a few hundred MB/s.
 const STEP: u64 = 256 * 1024;
 
+fn step() -> u64 { std::env::var("COORD_POC_PACE_KB").ok().and_then(|v| v.parse::<u64>().ok()).map_or(STEP, |k| k * 1024) }
+
 /// Where pieces are started and awaited: the file, or a test's record.
 pub(crate) trait Writeback: std::fmt::Debug + Send + Sync + 'static {
     /// Hand `range`'s dirty bytes to the device.
@@ -65,7 +67,7 @@ pub(crate) struct Paced<B, W> {
 impl Paced<FileBackend, File> {
     /// redb's own file backend over `file`, opened for reading and writing.
     pub(crate) fn over_file(file: File) -> Result<Self, redb::DatabaseError> {
-        let writeback = coord_writeback::supported(&file)
+        let writeback = (step() > 0 && coord_writeback::supported(&file))
             .then(|| file.try_clone())
             .transpose()?;
         Ok(Paced::new(FileBackend::new(file)?, writeback))
@@ -87,7 +89,7 @@ impl<B, W: Writeback> Paced<B, W> {
     fn pace(&self, writeback: &W) -> io::Result<()> {
         let written =
             std::mem::take(&mut *self.written.lock().unwrap_or_else(PoisonError::into_inner));
-        let pieces = pieces(written, STEP);
+        let pieces = pieces(written, step().max(1));
         // One piece is what the sync alone would send.
         if pieces.len() < 2 {
             return Ok(());

@@ -83,6 +83,34 @@ def io_bytes(pid):
     return {k: int(v) for k, v in re.findall(r"^(\w+): (\d+)", text, re.M)}
 
 
+def disks():
+    """Writes, MiB written, write ms, busy ms, flushes over the whole disks."""
+    t = [0] * 5
+    for l in open("/proc/diskstats"):
+        f = l.split()
+        if re.fullmatch(r"(sd|vd)[a-z]+|nvme\d+n\d+", f[2]):
+            for i, v in enumerate((int(f[7]), int(f[9]) / 2048, int(f[10]), int(f[12]), int(f[18]) if len(f) > 18 else 0)):
+                t[i] += v
+    return t
+
+
+class Sampler:
+    def __init__(self):
+        import threading
+        self.rows, self.on = [], True
+        self.t = threading.Thread(target=self.run); self.t.start()
+
+    def run(self):
+        last = (time.time(), disks())
+        while self.on:
+            time.sleep(1)
+            now = (time.time(), disks()); d = now[0] - last[0]
+            self.rows.append([round((b - a) / d, 1) for a, b in zip(last[1], now[1])]); last = now
+
+    def done(self):
+        self.on = False; self.t.join(); return self.rows
+
+
 def pinned(cpus, argv):
     return ["taskset", "-c", cpus, *argv] if cpus else argv
 
@@ -309,6 +337,7 @@ def one(a, round_, name, side, run_dir, state):
         threads = [thread_cpu(p) for p in pids]
         io = [io_bytes(p) for p in pids]
         report_path = run_dir / "client.json"
+        dev0, sampler = disks(), Sampler()
         client = subprocess.Popen(pinned(a.client_cpus, side.load(a, state, report_path)),
                                   stderr=open(run_dir / "client.log", "w"), stdout=subprocess.DEVNULL)
         perf = None
@@ -319,6 +348,7 @@ def one(a, round_, name, side, run_dir, state):
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         _, status, usage = os.wait4(client.pid, 0)
         client.returncode = os.waitstatus_to_exitcode(status)
+        dev1, series = disks(), sampler.done()
         if perf:
             perf.wait()
         after = [cpu_seconds(p) for p in pids]
@@ -349,6 +379,8 @@ def one(a, round_, name, side, run_dir, state):
         "client_us_per_op": (usage.ru_utime + usage.ru_stime) / every * 1e6,
         "threads_us_per_op": {k: round(v / every * 1e6, 1) for k, v in sorted(split.items(), key=lambda i: -i[1])},
         "write_bytes_per_op": sum(b["write_bytes"] - x["write_bytes"] for b, x in zip(io_after, io)) / every,
+        "dev_kib_per_op": (dev1[1] - dev0[1]) * 1024 / every, "dev_writes_per_op": (dev1[0] - dev0[0]) / every,
+        "dev_flushes_per_op": (dev1[4] - dev0[4]) / every, "dev_series": series,
         "wchar_per_op": sum(b["wchar"] - x["wchar"] for b, x in zip(io_after, io)) / every,
         "syscw_per_op": sum(b["syscw"] - x["syscw"] for b, x in zip(io_after, io)) / every,
         "memory_mib": {k: round(statistics.mean(m[k] for m in mem), 1) for k in mem[0]},
