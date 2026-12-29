@@ -368,6 +368,9 @@ impl Lowered {
     /// the commit leaves the same rows; the key index saw every one of
     /// them as it was assigned, before it got here.
     fn keep(&mut self, update: StoreUpdate) {
+        if update.collection == Collection::EventsV1.id() && std::env::var_os("COORD_POC_NOEV").is_some() {
+            return;
+        }
         match self.mode {
             Mode::Projection => {}
             Mode::Diverting | Mode::MemoryOnly if diverted(update.collection) => {
