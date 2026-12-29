@@ -977,12 +977,23 @@ impl Opened {
         let represented = baseline.map_or(LocalJournalSeq::ZERO, |pointer| pointer.represented);
         // The recovery map at `C` (task-d117, step 2): the image's protocol
         // rows and pending payloads, which the attach lays `(C, J]` over.
+        // Executed history lies over the segments it names, in a directory
+        // beside the images (step 4): one missing or damaged stops the
+        // node here, since its rows are in no journal.
+        let unread = |e: String| StoreError::Refused {
+            root: show(&checkpoint_root),
+            reason: format!("the local image's recovery rows could not be read: {e}"),
+        };
+        let segments = checkpoints
+            .segments(store.identity(), domain_id)
+            .map_err(|e| unread(e.to_string()))?;
         let recovery = match &image {
-            Some(image) => image.recovery_image().map_err(|e| StoreError::Refused {
-                root: show(&checkpoint_root),
-                reason: format!("the local image's recovery rows could not be read: {e}"),
-            })?,
-            None => coord_storage::journaled::RecoveryImage::initial(),
+            Some(image) => image
+                .recovery_image(Some(segments))
+                .map_err(|e| unread(e.to_string()))?,
+            None => coord_storage::journaled::RecoveryImage::initial()
+                .keep_history_in(segments, &Default::default())
+                .map_err(|e| unread(format!("{e:?}")))?,
         };
         if recovery.represented() != represented {
             return Err(StoreError::Refused {
