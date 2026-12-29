@@ -818,11 +818,40 @@ impl JournalRecordV1 {
     pub fn encode_into(&self, buf: &mut Vec<u8>) -> Result<(), RecordError> {
         let start = buf.len();
         buf.reserve(self.encoded_len);
-        postcard::serialize_with_flavor(&self.wire(), Append(buf)).map_err(|_| {
+        // PoC: an execution's record without its redo, as if replay ran the
+        // command again. Such a journal does not replay.
+        static NOREDO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let mut body = None;
+        if *NOREDO.get_or_init(|| std::env::var_os("COORD_POC_NOREDO").is_some()) {
+            body = match &*self.body {
+                RecordBody::ApplicationOutcome { context, base, position, revision, result_digest, .. } => {
+                    Some(RecordBody::ApplicationOutcome {
+                        context: context.clone(),
+                        base: base.clone(),
+                        position: position.clone(),
+                        revision: revision.clone(),
+                        result_digest: *result_digest,
+                        updates: Vec::new(),
+                    })
+                }
+                RecordBody::ApplicationGroup { context, base, outcomes, .. } => Some(RecordBody::ApplicationGroup {
+                    context: context.clone(),
+                    base: base.clone(),
+                    outcomes: outcomes.clone(),
+                    updates: Vec::new(),
+                }),
+                _ => None,
+            };
+        }
+        let body = body.map(Arc::new);
+        let mut wire = self.wire();
+        if let Some(body) = &body {
+            wire.body = body;
+        }
+        postcard::serialize_with_flavor(&wire, Append(buf)).map_err(|_| {
             buf.truncate(start);
             RecordError::TooLarge
         })?;
-        debug_assert_eq!(buf.len() - start, self.encoded_len);
         Ok(())
     }
 

@@ -451,12 +451,17 @@ pub mod poc {
                 s.positions = 0;
                 s.next += 1;
                 let path = format!("{dir}/{}-{}.seg", std::process::id(), s.next);
+                let old = s.next.checked_sub(8).map(|n| format!("{dir}/{}-{n}.seg", std::process::id()));
                 std::thread::spawn(move || {
                     use std::io::Write as _;
                     let bytes = if on("COORD_POC_SEG_LZ4") { lz4_flex::compress(&bytes) } else { bytes };
                     let mut f = std::fs::File::create(path).unwrap();
                     f.write_all(&bytes).unwrap();
                     f.sync_all().unwrap();
+                    // As if forgotten below a floor eight segments back.
+                    if let Some(old) = old {
+                        let _ = std::fs::remove_file(old);
+                    }
                 });
             }
         }
