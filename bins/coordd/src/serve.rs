@@ -4830,6 +4830,11 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
             };
             let writer = std::thread::Builder::new().name("history".into());
             let over = self.history.over(now);
+            let over = if std::env::var_os("COORD_POC_UNPACED").is_some() {
+                std::time::Duration::ZERO
+            } else {
+                over
+            };
             match writer.spawn(move || job.run_over(over)) {
                 Ok(out) => {
                     self.history.out = Some(out);
