@@ -21,7 +21,7 @@ jobs:
           chmod +x "$RUNNER_TEMP"/bin/*
           sudo sysctl -w net.core.rmem_max=16777216 net.core.wmem_max=16777216
           sudo modprobe sch_netem || { sudo apt-get update -q; sudo apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)"; sudo modprobe sch_netem; }
-          which gdb || sudo apt-get install -y gdb
+          which gdb || { sudo apt-get update -q; sudo apt-get install -y --no-install-recommends gdb; } || true
       - run: python3 scripts/bench/wedge.py "$RUNNER_TEMP/bin" "$RUNNER_TEMP/diag" 75
       - if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
