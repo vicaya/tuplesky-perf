@@ -211,9 +211,18 @@ impl<V: OrderedRead> Pinned<V> {
         let (chunks, abandoned) = {
             let bounded = Bounded::new(self.view.view(), deadline);
             let chunks =
-                images.stream_chunks(&bounded, self.origin, self.represented, limits, || {
-                    bounded.check().map_err(LocalError::from)
-                });
+{
+                    let mbs: f64 = std::env::var("COORD_POC_IMAGE_MBS").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0);
+                    let mut chunks = 0u32;
+                    images.stream_chunks(&bounded, self.origin, self.represented, limits, || {
+                        chunks += 1;
+                        if mbs > 0.0 {
+                            let due = started + Duration::from_secs_f64(5.0 * (1.0 + f64::from(chunks) * limits.chunk_target_bytes as f64 / 5e6 / mbs).log2());
+                            std::thread::sleep(due.saturating_duration_since(Instant::now()));
+                        }
+                        bounded.check().map_err(LocalError::from)
+                    })
+                };
             (chunks, bounded.exceeded.get())
         };
         // Nothing reads the snapshot past the last chunk, so the engine
