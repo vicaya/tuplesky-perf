@@ -91,14 +91,17 @@ pub(crate) struct Imaged {
 impl Imaged {
     /// The segments of the image an attach was made from.
     pub(crate) fn from(represented: LocalJournalSeq, segments: Segments) -> Self {
-        Imaged {
-            held: vec![(represented, segments)],
-        }
+        let mut imaged = Imaged { held: Vec::new() };
+        imaged.hold(represented, segments);
+        imaged
     }
 
     /// Hold those of an image at `represented`, whose pointer may be in the
     /// journal from here on.
     pub(crate) fn hold(&mut self, represented: LocalJournalSeq, segments: Segments) {
+        if cfg!(feature = "negative-control-forget-an-images-segments") {
+            return;
+        }
         self.held.push((represented, segments));
     }
 

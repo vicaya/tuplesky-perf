@@ -520,6 +520,9 @@ pub struct Opened {
     boot: BootId,
     /// Where this node's local recovery checkpoints are published.
     checkpoint_root: PathBuf,
+    /// The most positions a segment of executed history holds
+    /// (`limits.history_segment_positions`).
+    history_segment_positions: u64,
     /// An authorized replacement's adoption, still to be made durable.
     adoption: Option<Adoption>,
     /// How the projection's generation is opened, for a reinstall
@@ -854,6 +857,10 @@ pub fn open_storage_with(
         replica,
         boot,
         checkpoint_root,
+        history_segment_positions: config
+            .limits
+            .history_segment_positions
+            .unwrap_or(coord_storage::history::SEGMENT_POSITIONS),
         adoption,
         options: OpenOptions {
             cache_bytes: config.state.cache_bytes,
@@ -902,6 +909,7 @@ impl Opened {
             replica,
             boot,
             checkpoint_root,
+            history_segment_positions,
             adoption,
             options,
             mut phases,
@@ -954,13 +962,12 @@ impl Opened {
         // image that no longer loads has to stop the node here rather than
         // when a recovery needs it.
         let reading = std::time::Instant::now();
-        let checkpoints =
-            coord_checkpoint::LocalCheckpointStore::open(&checkpoint_root).map_err(|e| {
-                StoreError::Refused {
-                    root: show(&checkpoint_root),
-                    reason: format!("the local checkpoint directory could not be opened: {e}"),
-                }
-            })?;
+        let checkpoints = coord_checkpoint::LocalCheckpointStore::open(&checkpoint_root)
+            .map_err(|e| StoreError::Refused {
+                root: show(&checkpoint_root),
+                reason: format!("the local checkpoint directory could not be opened: {e}"),
+            })?
+            .cutting_history_at(history_segment_positions);
         let baseline = store
             .recovery_baseline(domain_id)
             .map_err(|e| StoreError::Refused {

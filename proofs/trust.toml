@@ -1123,7 +1123,7 @@ why = "every `BTreeMap` keeps its own invariant, and the three functions that `f
 [[trust]]
 file = "crates/coord-storage/src/history/rows.rs"
 kind = "trusted"
-sha256 = { module = "ca48c307e7e6808438acc9e2d4b20b5f287c6620d750c3c1ffda6b6c0789b24a" }
+sha256 = { module = "8f2e738da4dc3b2c0bc07876d87e8cb409f7ab2cfcbf909e7da7ca5e5d7e96d1" }
 why = "a map by position and a row of bytes held by many: each function is one call of `imbl`'s or of the standard library's, and what is assumed is that a map is a map, ordered by position, that a clone holds the same, and that two pointers to one allocation read the same bytes"
 
 [[trust]]

@@ -145,6 +145,11 @@ impl<V: Clone> Positions<V> {
         self.0.len()
     }
 
+    /// Whether it holds none.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     /// Every value with its position, in order.
     pub fn iter(&self) -> impl Iterator<Item = (u64, &V)> {
         self.0.iter().map(|(position, value)| (*position, value))

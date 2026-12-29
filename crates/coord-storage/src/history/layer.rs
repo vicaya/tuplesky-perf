@@ -74,10 +74,8 @@ impl Segments {
         ensures self.ends_at(r),
     ))]
     pub fn last(&self) -> Option<u64> {
-        match self.by_first.at_or_before(u64::MAX) {
-            Some((_, segment)) => Some(segment.name().last),
-            None => None,
-        }
+        let (_, segment) = self.by_first.at_or_before(u64::MAX)?;
+        Some(segment.name().last)
     }
 
     /// The segment that holds `position`.
@@ -648,8 +646,8 @@ impl History {
         if position < last {
             runs.push_front((position + 1, last));
         }
-        let left = position < last || runs.len() > 0;
-        if left {
+        let left = runs.len();
+        if position < last || left > 0 {
             self.settling = Some(Settling { written, runs });
         }
         true
