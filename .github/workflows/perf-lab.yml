@@ -8,25 +8,21 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        rtt: [40]
-        workers: ["0", "default"]
-        copy: [1, 2, 3]
-        include:
-          - { rtt: 0, workers: "0", copy: 1 }
-          - { rtt: 0, workers: "default", copy: 1 }
+        side: [head, base]
+        copy: [1, 2]
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
         with: { persist-credentials: false }
       - env: { GH_TOKEN: "${{ github.token }}" }
         run: |
-          gh run download 52413593456 --repo "$GITHUB_REPOSITORY" --name perf-lab-bin-head-x86_64 --dir "$RUNNER_TEMP/bin"
+          gh run download 52413593456 --repo "$GITHUB_REPOSITORY" --name perf-lab-bin-${{ matrix.side }}-x86_64 --dir "$RUNNER_TEMP/bin"
           chmod +x "$RUNNER_TEMP"/bin/*
           sudo sysctl -w net.core.rmem_max=16777216 net.core.wmem_max=16777216
           sudo modprobe sch_netem || { sudo apt-get update -q; sudo apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)"; sudo modprobe sch_netem; }
-          which tcpdump || sudo apt-get install -y tcpdump
-      - run: python3 scripts/bench/connect_diag.py --bins "$RUNNER_TEMP/bin" --rtt-ms ${{ matrix.rtt }} --workers ${{ matrix.workers }} --minutes 40 --out "$RUNNER_TEMP/diag"
+          which gdb || sudo apt-get install -y gdb
+      - run: python3 scripts/bench/wedge.py "$RUNNER_TEMP/bin" "$RUNNER_TEMP/diag" 75
       - if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        with: { name: "diag-${{ matrix.rtt }}-${{ matrix.workers }}-${{ matrix.copy }}", path: "${{ runner.temp }}/diag", if-no-files-found: ignore }
+        with: { name: "wedge-${{ matrix.side }}-${{ matrix.copy }}", path: "${{ runner.temp }}/diag", if-no-files-found: ignore }
