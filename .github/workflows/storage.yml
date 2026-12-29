@@ -1,0 +1,59 @@
+name: events-log
+on:
+  push:
+    branches: [perf/events]
+permissions:
+  contents: read
+  actions: read
+env:
+  CARGO_INCREMENTAL: "0"
+  ETCD_VERSION: "3.7.5"
+jobs:
+  build:
+    strategy:
+      matrix: {arch: [x86_64, aarch64], side: [step4, events]}
+    runs-on: ${{ matrix.arch == 'x86_64' && 'ubuntu-24.04' || 'ubuntu-24.04-arm' }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with: {ref: "${{ matrix.side == 'step4' && '6f9268d03a0bca1ab842d6ecb58f38ad9c2c4f91' || github.sha }}"}
+      - run: rustup show active-toolchain || rustup toolchain install
+      - run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          scripts/build/pgo.sh "$RUNNER_TEMP/bin"
+          cp target/release/{coord-harness,coord-wan-bench} "$RUNNER_TEMP/bin/"; rm -f "$RUNNER_TEMP"/bin/*.profdata; strip --strip-debug "$RUNNER_TEMP"/bin/*
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with: {name: "pipe-${{ matrix.arch }}-${{ matrix.side }}", path: "${{ runner.temp }}/bin"}
+  measure:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix: {arch: [x86_64, aarch64], n: [1, 2, 3, 4, 5, 6, 7, 8], exclude: [{arch: aarch64, n: 5}, {arch: aarch64, n: 6}, {arch: aarch64, n: 7}, {arch: aarch64, n: 8}]}
+    runs-on: ${{ matrix.arch == 'x86_64' && 'ubuntu-24.04' || 'ubuntu-24.04-arm' }}
+    timeout-minutes: 200
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        with: {go-version-file: adapters/kine/go.mod, cache-dependency-path: adapters/kine/go.sum}
+      - run: |
+          cd "$RUNNER_TEMP"; for s in step4 events; do gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "pipe-${{ matrix.arch }}-$s" --dir bin/$s; done; chmod +x bin/*/*
+          file=etcd-v$ETCD_VERSION-linux-${{ matrix.arch == 'x86_64' && 'amd64' || 'arm64' }}.tar.gz
+          curl -fsSLO --retry 5 "https://github.com/etcd-io/etcd/releases/download/v$ETCD_VERSION/$file"
+          mkdir bin/etcd && tar -xzf "$file" -C bin/etcd --strip-components=1
+          cd "$GITHUB_WORKSPACE/adapters/kine" && go build -o "$RUNNER_TEMP/bin/etcd/etcd-bench" ./cmd/etcd-bench
+          sudo sysctl -w net.core.rmem_max=16777216 net.core.wmem_max=16777216
+          sudo modprobe dm-delay || { sudo apt-get update -q; sudo apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)"; sudo modprobe dm-delay; }
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - run: |
+          lscpu | sed -n 's/^Model name: *//p' | tee "$RUNNER_TEMP/cpu"; lsblk -o NAME,SIZE,ROTA,MODEL,MOUNTPOINT; df -h "$RUNNER_TEMP"; b=$RUNNER_TEMP/bin; w=runtime.worker_threads=0
+          lab() { name=$1; shift; echo "== $name"; python3 scripts/bench/lab.py --out "$RUNNER_TEMP/lab/$name" --rounds 3 --server-cpus 0-2 --client-cpus 3 \
+            --keyspace 10000 --hot-keys 16 --value-bytes 256 --state "$RUNNER_TEMP/state" --side "step4@$w=$b/step4" --side "events@$w=$b/events" --side "etcd=$b/etcd" "$@" || true; cat "$RUNNER_TEMP/lab/$name/table.md"; }
+          mkdir -p "$RUNNER_TEMP/lab"; cp "$RUNNER_TEMP/cpu" "$RUNNER_TEMP/lab/"
+          lab writes-30 --callers 30 --ops 500000 --mix put=50,contended=50
+          lab mixed-30 --callers 30 --ops 600000
+          lab writes-120 --callers 120 --ops 600000 --mix put=50,contended=50
+          lab mixed-120 --callers 120 --ops 800000
+      - if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with: {name: "lab-${{ matrix.arch }}-${{ matrix.n }}", path: "${{ runner.temp }}/lab"}
