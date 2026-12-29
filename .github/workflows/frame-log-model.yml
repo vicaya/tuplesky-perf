@@ -1,0 +1,29 @@
+name: frame log model
+on:
+  push:
+    branches: [perf/frame-log-model]
+permissions:
+  contents: read
+concurrency:
+  group: frame-log-model
+  cancel-in-progress: true
+jobs:
+  bound:
+    strategy:
+      fail-fast: false
+      matrix:
+        name: ["frame-fast-crash","frame-fast-ballots","frame-fast-three","frame-crashes","frame-slow-ballots","frame-five-slow","frame-five-fast","frame-five-one","frame-five-two","frame-catch-up","frame-frontier","frame-five-learn","frame-reads","frame-reads-two","frame-reads-end"]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - name: run
+        run: |
+          export JAVA_HOME=$JAVA_HOME_21_X64 PATH=$JAVA_HOME_21_X64/bin:$PATH
+          python3 scripts/ci/install_tools.py --models | tail -2
+          export PATH=$HOME/.cargo/bin:$PATH
+          mkdir w; cp spec/tla/*.tla spec/tla/bounds/${{ matrix.name }}.cfg w; cd w
+          rc=0; TLA_JAVA_OPTS="-XX:+UseParallelGC -Xmx11g" timeout 330m tlc -workers 4 -deadlock -cleanup -config ${{ matrix.name }}.cfg FrameLogMC.tla > out 2>&1 || rc=$?
+          grep -E "Invariant|No error|states generated|graph search|Progress" out | tail -4
+          grep -A400 "is violated" out | head -400 || true
+          exit $rc
