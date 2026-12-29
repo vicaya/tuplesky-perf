@@ -143,11 +143,16 @@ jobs:
           lab() { # NAME, then lab.py's arguments
             name=$1; shift
             w=runtime.worker_threads=0
+            # A voter that never executes can't answer a read, so writes only.
+            lazy=()
+            case $name in
+              writes-*) lazy=(--side "m2l2@$w,POC_FRAMES=2,POC_LAZY=2=$bin/head-pgo") ;;
+            esac
             echo "== ${{ matrix.limit }} $name ($MODEL)"
             python3 scripts/bench/lab.py --out "$RUNNER_TEMP/lab/$name" --rounds "$ROUNDS" \
               --server-cpus 0-2 --client-cpus 3 \
               --side "m0@$w=$bin/head-pgo" --side "m1@$w,POC_FRAMES=1=$bin/head-pgo" \
-              --side "m2@$w,POC_FRAMES=2=$bin/head-pgo" --side "m2l2@$w,POC_FRAMES=2,POC_LAZY=2=$bin/head-pgo" \
+              --side "m2@$w,POC_FRAMES=2=$bin/head-pgo" "${lazy[@]}" \
               --side "etcd=$bin/etcd" "$@" \
               || { echo "$name has a round without a reading"; failed=1; }
             { echo "### ${{ matrix.limit }}: $name — $MODEL"; echo; cat "$RUNNER_TEMP/lab/$name/table.md" || true; echo; } \
