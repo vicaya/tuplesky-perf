@@ -3107,7 +3107,10 @@ impl Leader {
         let quorum = self.poc.quorum(self.config.quorum.slow_size());
         if crate::frame_poc::mode() == 2 {
             let end = quorum.min(self.poc.log.durable());
-            self.poc.log.commit(end);
+            let newly = self.poc.log.commit(end);
+            if let Some(learned) = self.learned.as_mut() {
+                learned.extend(newly);
+            }
             return;
         }
         while let Some((seqnum, command)) = self.poc.waiting.front().copied()

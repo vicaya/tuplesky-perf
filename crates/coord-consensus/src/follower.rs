@@ -5312,7 +5312,7 @@ impl Follower {
             return Vec::new();
         }
         if self.poc.active {
-            self.poc.log.commit(through + 1);
+            let _ = self.poc.log.commit(through + 1).count();
             if self.poc.lazy {
                 self.poc.log.drop_decided();
             }

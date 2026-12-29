@@ -105,8 +105,14 @@ impl Log {
         };
         self.durable
     }
-    pub fn commit(&mut self, end: u64) {
-        self.committed = self.committed.max(end.min(self.next().0));
+    /// Commits below `end`; the commands that newly are.
+    pub fn commit(&mut self, end: u64) -> impl Iterator<Item = CommandId> + '_ {
+        let from = self.committed;
+        self.committed = from.max(end.min(self.next().0));
+        let at = |seq: u64| usize::try_from(seq - self.front).unwrap_or(usize::MAX);
+        self.queue
+            .range(at(from.max(self.front))..at(self.committed.max(self.front)))
+            .map(|e| e.command)
     }
     pub const fn durable(&self) -> u64 {
         self.durable
