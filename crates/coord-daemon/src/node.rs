@@ -1130,6 +1130,10 @@ const GROUP_QUEUE_ROOM: usize = 128;
 /// slow disk can take a tenth of a second, and a voter journals about three
 /// records a command meanwhile.
 const PIPELINE_RECORDS: usize = 4096;
+fn poc_old_bound() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("COORD_POC_OLD_BOUND").is_some())
+}
 
 /// The bytes of those records, for commands with large values.
 const PIPELINE_BYTES: usize = 32 << 20;
@@ -3218,6 +3222,9 @@ impl<P: Persistence> Node<P> {
         };
         out.absorb(self.release_through_settled(ballot)?);
         out.absorb(self.release_journaled(ballot)?);
+        if poc_old_bound() && self.applier.store().unmaterialized() > 256 {
+            out.absorb(self.drain(ballot)?);
+        }
         while self.projection_behind() {
             let owed = self.applier.store().unmaterialized();
             let applier = &mut self.applier;
