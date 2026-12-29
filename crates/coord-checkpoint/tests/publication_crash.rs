@@ -435,6 +435,15 @@ impl Kits {
     }
 }
 
+/// Limits that cut an image of the few rows here into several chunks, of
+/// which the second image finds some as they were and links them.
+fn image_limits() -> LocalLimits {
+    LocalLimits {
+        chunk_target_bytes: 128,
+        ..LocalLimits::default()
+    }
+}
+
 /// Journal and materialize [`STEPS`] steps, one flush each, publishing a
 /// baseline after each of [`PUBLISH_AFTER`], until the first failure or
 /// the crash.
@@ -533,7 +542,7 @@ fn workload(
             }
             if PUBLISH_AFTER.contains(&step) {
                 let before = kits.ops();
-                let published = domain.publish_local(&checkpoints, &LocalLimits::default());
+                let published = domain.publish_local(&checkpoints, &image_limits());
                 let after = kits.ops();
                 boot.windows.push(std::array::from_fn(|d| {
                     (before[d] - boot.setup[d] + 1, after[d] - boot.setup[d])
@@ -957,7 +966,14 @@ fn check(
 /// windows of each device's operations.
 fn probe(replay: Option<DurableCadence>) -> Boot {
     let dir = tempfile::tempdir().unwrap();
-    let (boot, _) = workload(&dir.path().join("journal"), replay, None, None);
+    let (boot, kits) = workload(&dir.path().join("journal"), replay, None, None);
+    let of = |kind: fn(&ckit::Op) -> bool| kits.images.log().iter().filter(|op| kind(op)).count();
+    let links = of(|op| matches!(op, ckit::Op::Link { .. }));
+    let chunks = of(|op| matches!(op, ckit::Op::Create { path } if path.contains("/chunk-")));
+    assert!(
+        links >= 2 && chunks > links,
+        "{links} chunks linked, {chunks} written"
+    );
     assert_eq!(boot.acked, STEPS, "the workload runs to the end unfaulted");
     assert_eq!(boot.windows.len(), PUBLISH_AFTER.len());
     assert_eq!(boot.segments.len(), 2, "segments are written twice");

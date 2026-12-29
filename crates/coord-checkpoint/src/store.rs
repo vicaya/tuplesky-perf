@@ -37,11 +37,12 @@
 //! projection and never permission to initialize: the node knows it
 //! published that image, so not finding it is damage, not absence.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use coord_journal_api::frontier::{CheckpointPointerV1, LOCAL_CHECKPOINT_FORMAT_V1};
@@ -56,8 +57,8 @@ use crate::local::{
     check_manifest, export_into, verify_local, verify_local_each,
 };
 use crate::manifest::{
-    ArtifactError, ChunkV1, MAX_CHUNK_BYTES, MAX_MANIFEST_BYTES, SharedCheckpointV1,
-    SharedManifestV1,
+    ArtifactError, ChunkDescriptorV1, ChunkV1, MAX_CHUNK_BYTES, MAX_MANIFEST_BYTES,
+    SharedCheckpointV1, SharedManifestV1,
 };
 use crate::verify::verify_shared;
 use coord_store_api::engine::OrderedRead;
@@ -202,6 +203,7 @@ impl StreamedChunks {
 struct ToFiles<'a, F> {
     fs: &'a dyn ImageFs,
     pending: &'a Path,
+    last: Option<&'a LastImage>,
     checks: ChunkChecks,
     after: F,
     write: Duration,
@@ -210,17 +212,60 @@ struct ToFiles<'a, F> {
 impl<F: FnMut(usize) -> Result<(), LocalError>> ChunkSink for ToFiles<'_, F> {
     type Error = StreamedError;
 
-    fn sealed(&mut self, chunk: ChunkV1, encoded: &[u8]) -> Result<(), StreamedError> {
+    fn sealed(
+        &mut self,
+        chunk: ChunkV1,
+        encoded: &[u8],
+        descriptor: &ChunkDescriptorV1,
+    ) -> Result<(), StreamedError> {
         // The descriptor was made from `encoded` just now; what is left
         // to check is the rows' order across chunks and their counts.
         self.checks.sealed(&chunk)?;
         let started = Instant::now();
-        self.fs
-            .write_synced(&self.pending.join(chunk_name(chunk.ordinal)), encoded)?;
+        let path = self.pending.join(chunk_name(descriptor.ordinal));
+        if !self.linked(descriptor, &path)? {
+            self.fs.write_synced(&path, encoded)?;
+        }
         self.write += started.elapsed();
         (self.after)(encoded.len())?;
         Ok(())
     }
+}
+
+impl<F> ToFiles<'_, F> {
+    /// Give the last image's file of these very bytes the name `path` too.
+    /// `false`, and nothing there, if it holds none, or the file is gone or
+    /// its file system doesn't have this.
+    fn linked(&self, descriptor: &ChunkDescriptorV1, path: &Path) -> io::Result<bool> {
+        let Some(last) = self.last else {
+            return Ok(false);
+        };
+        let Some(ordinal) = last.held.get(&descriptor.digest) else {
+            return Ok(false);
+        };
+        match self
+            .fs
+            .hard_link(&last.dir.join(chunk_name(*ordinal)), path)
+        {
+            Ok(()) => Ok(true),
+            // Made after all, it is the last image's file: writing `path`
+            // would write over that.
+            Err(e) if self.fs.exists(path) => Err(e),
+            Err(_) => Ok(false),
+        }
+    }
+}
+
+/// An image this store has sealed or loaded, whose chunks the next may hold
+/// as well: an image is mostly rows that were in the one before it. A chunk
+/// is the same where its digest is, and its file is durable: a sealed image's
+/// is synced, and a loaded one's was before the pointer to it was durable.
+#[derive(Debug)]
+struct LastImage {
+    dir: PathBuf,
+    chunks: Vec<ChunkDescriptorV1>,
+    /// The ordinal of the chunk with each digest.
+    held: HashMap<Digest32, u32>,
 }
 
 impl From<ArtifactError> for StoreError {
@@ -334,6 +379,8 @@ pub struct LocalCheckpointStore {
     fs: Arc<dyn ImageFs>,
     /// The most positions a segment of executed history holds.
     segment_positions: u64,
+    /// The image whose chunks the next need not write again.
+    last: Arc<Mutex<Option<Arc<LastImage>>>>,
 }
 
 impl LocalCheckpointStore {
@@ -350,6 +397,7 @@ impl LocalCheckpointStore {
             root: root.to_path_buf(),
             fs,
             segment_positions: SEGMENT_POSITIONS,
+            last: Arc::default(),
         })
     }
 
@@ -398,9 +446,9 @@ impl LocalCheckpointStore {
         // so a chunk is encoded once here (task-d92). The image is not
         // known to verify until the walk returns, and until then it is
         // only a pending directory, which nothing reads.
-        let written = verify_local_each(checkpoint, |chunk, encoded| {
+        let written = verify_local_each(checkpoint, |descriptor, encoded| {
             self.fs
-                .write_synced(&pending.join(chunk_name(chunk.ordinal)), encoded)
+                .write_synced(&pending.join(chunk_name(descriptor.ordinal)), encoded)
                 .map_err(StoreError::Io)
         });
         if let Err(e) = written {
@@ -413,9 +461,10 @@ impl LocalCheckpointStore {
     /// [`LocalCheckpointStore::write`] of the image [`export_local`]
     /// would produce from `view`, with each chunk written to its file as
     /// soon as it is sealed (task-d126), so the export holds one chunk at
-    /// a time rather than the whole image. The files, the manifest and
-    /// the pointer are the same bytes `write` would make of
-    /// `export_local`'s image of the same view, and the order is the same:
+    /// a time rather than the whole image. The rows are those of
+    /// `export_local`'s image of the same view, and where this store has no
+    /// image yet, so are the files, the manifest and the pointer. The order
+    /// is the same:
     /// every file synced, the pending directory synced, renamed into
     /// place, the root synced.
     ///
@@ -449,6 +498,10 @@ impl LocalCheckpointStore {
     /// in the result, and [`StreamedChunks::seal`] removes
     /// the pending directory for it.
     ///
+    /// A chunk of the last image this store sealed or loaded that comes out
+    /// the same is not written again: its file is linked into this image, so
+    /// that what an image writes is what changed since the last.
+    ///
     /// Each attempt creates its pending directory exclusively, so two
     /// exports at one position never write into each other's files.
     pub fn stream_chunks<V: OrderedRead>(
@@ -473,22 +526,24 @@ impl LocalCheckpointStore {
             }
         };
         let created = started.elapsed();
+        let last = self.last().clone();
+        let cuts = last.as_ref().map_or(&[][..], |last| &last.chunks);
         let sink = ToFiles {
             fs: self.fs.as_ref(),
             pending: &pending,
+            last: last.as_deref(),
             checks: ChunkChecks::new(),
             after,
             write: Duration::ZERO,
         };
         let mut write = created;
-        let exported = export_into(view, history, origin, represented, limits, sink).and_then(
-            |(manifest, sink)| {
+        let exported = export_into(view, history, origin, represented, limits, cuts, sink)
+            .and_then(|(manifest, sink)| {
                 write += sink.write;
                 check_manifest(&manifest, manifest.chunks.len())?;
                 sink.checks.finish(&manifest)?;
                 Ok(manifest)
-            },
-        );
+            });
         StreamedChunks {
             store: self.clone(),
             pending: Some(pending),
@@ -583,13 +638,35 @@ impl LocalCheckpointStore {
             if same_image(self.fs.as_ref(), pending, &image)? {
                 self.fs.remove_dir_all(pending)?;
                 self.fs.sync_dir(&self.root)?;
-                return Self::pointer(manifest_value);
+                return self.sealed(manifest_value);
             }
             self.fs.remove_dir_all(&image)?;
         }
         self.fs.rename(pending, &image)?;
         self.fs.sync_dir(&self.root)?;
-        Self::pointer(manifest_value)
+        self.sealed(manifest_value)
+    }
+
+    fn last(&self) -> MutexGuard<'_, Option<Arc<LastImage>>> {
+        self.last.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The image `manifest` describes is in its place, durable: the next
+    /// may hold its chunks.
+    fn keep_last(&self, manifest: &LocalManifestV1) {
+        let chunks = manifest.chunks.clone();
+        *self.last() = Some(Arc::new(LastImage {
+            dir: self.image_dir(&manifest.root),
+            held: chunks.iter().map(|c| (c.digest, c.ordinal)).collect(),
+            chunks,
+        }));
+    }
+
+    /// The pointer to the image `manifest` describes, which is in its place.
+    fn sealed(&self, manifest: &LocalManifestV1) -> Result<CheckpointPointerV1, StoreError> {
+        let pointer = Self::pointer(manifest)?;
+        self.keep_last(manifest);
+        Ok(pointer)
     }
 
     /// The pointer that selects the image `manifest` describes.
@@ -648,6 +725,7 @@ impl LocalCheckpointStore {
         }
         let checkpoint = LocalCheckpointV1 { manifest, chunks };
         verify_local(&checkpoint).map_err(StoreError::Invalid)?;
+        self.keep_last(&checkpoint.manifest);
         Ok(checkpoint)
     }
 

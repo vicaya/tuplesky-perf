@@ -10,7 +10,8 @@
 //!
 //! The operations are the stores' own, not a general file system: a
 //! file is only ever written whole and synced ([`ImageFs::write_synced`]),
-//! because an image's files are written once and never appended to. An
+//! because an image's files are written once and never appended to: a
+//! later image may hold one under a name of its own ([`ImageFs::hard_link`]). An
 //! image's file is only ever read whole and bounded
 //! ([`ImageFs::read_bounded`]), and a segment's of executed history, whose
 //! length its own index gives, a range at a time ([`ImageFs::read_range`]).
@@ -59,6 +60,10 @@ pub trait ImageFs: fmt::Debug + Send + Sync {
     /// Sync one directory's own entries, so a creation, rename or removal
     /// inside it survives a crash.
     fn sync_dir(&self, path: &Path) -> io::Result<()>;
+    /// Give the synced file `from` the name `to` as well, where nothing is:
+    /// durable once `to`'s directory is synced. A file system may not have
+    /// this.
+    fn hard_link(&self, from: &Path, to: &Path) -> io::Result<()>;
     /// Rename `from` to `to` within one directory.
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
     /// The entries of the directory `path`.
@@ -132,6 +137,10 @@ impl ImageFs for RealFs {
     /// platforms this build supports.
     fn sync_dir(&self, path: &Path) -> io::Result<()> {
         File::open(path)?.sync_all()
+    }
+
+    fn hard_link(&self, from: &Path, to: &Path) -> io::Result<()> {
+        fs::hard_link(from, to)
     }
 
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {

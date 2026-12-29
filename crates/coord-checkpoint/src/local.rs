@@ -257,7 +257,8 @@ pub struct LocalLimits {
     pub page_rows: u32,
     /// Bytes per engine page (must admit the largest row).
     pub page_bytes: u32,
-    /// Encoded bytes at which a chunk is closed.
+    /// Encoded bytes a chunk is closed at the latest at, and three quarters of
+    /// it where no earlier image's chunks say where.
     pub chunk_target_bytes: usize,
     /// Most chunks before the export is refused.
     pub max_chunks: usize,
@@ -368,9 +369,14 @@ pub(crate) trait ChunkSink {
     /// What a sink's own failure is; an export's is [`LocalError`].
     type Error: From<LocalError>;
 
-    /// `chunk`, sealed, and its encoding, from which its descriptor was
-    /// just made. Called in ordinal order.
-    fn sealed(&mut self, chunk: ChunkV1, encoded: &[u8]) -> Result<(), Self::Error>;
+    /// `chunk`, sealed, its encoding, and the descriptor just made from it.
+    /// Called in ordinal order.
+    fn sealed(
+        &mut self,
+        chunk: ChunkV1,
+        encoded: &[u8],
+        descriptor: &ChunkDescriptorV1,
+    ) -> Result<(), Self::Error>;
 }
 
 /// Every chunk kept, for an image produced in memory.
@@ -379,14 +385,32 @@ struct Buffered(Vec<ChunkV1>);
 impl ChunkSink for Buffered {
     type Error = LocalError;
 
-    fn sealed(&mut self, chunk: ChunkV1, _: &[u8]) -> Result<(), LocalError> {
+    fn sealed(
+        &mut self,
+        chunk: ChunkV1,
+        _: &[u8],
+        _: &ChunkDescriptorV1,
+    ) -> Result<(), LocalError> {
         self.0.push(chunk);
         Ok(())
     }
 }
 
-struct Chunker<S> {
+/// What a chunk of a local image says of its ordinal, whatever it is: the
+/// descriptor has it, and chunks of two images that hold the same rows are
+/// then the same bytes, which the later one need not write again.
+const NO_ORDINAL: u32 = 0;
+
+struct Chunker<'a, S> {
     target: usize,
+    /// The chunks of the last image that begin after the rows pushed so far.
+    ///
+    /// A chunk ends where one of those did, once it is a quarter full, and is
+    /// otherwise closed three quarters full past the last of them, but only
+    /// when full before it. So where rows were put or deleted, the chunks
+    /// after are the last image's again: what is left over from a chunk that
+    /// overflowed, if it is no quarter, fits in with the next.
+    cuts: &'a [ChunkDescriptorV1],
     max_chunks: usize,
     current: Vec<RowV1>,
     current_bytes: usize,
@@ -397,15 +421,36 @@ struct Chunker<S> {
     sink: S,
 }
 
-impl<S: ChunkSink> Chunker<S> {
+impl<S: ChunkSink> Chunker<'_, S> {
     fn push(&mut self, row: RowV1) -> Result<(), S::Error> {
         let size = row.bytes() + 8;
-        if !self.current.is_empty() && self.current_bytes + size > self.target {
+        let cut = self.cut(&row) && self.current_bytes >= self.target / 4;
+        let most = match self.cuts {
+            [] => self.target / 4 * 3,
+            _ => self.target,
+        };
+        if !self.current.is_empty() && (cut || self.current_bytes + size > most) {
             self.close()?;
         }
         self.current_bytes += size;
         self.current.push(row);
         Ok(())
+    }
+
+    /// Whether a chunk of the last image began with `row`.
+    fn cut(&mut self, row: &RowV1) -> bool {
+        let here = (row.collection, row.key.as_slice());
+        while let Some((next, rest)) = self.cuts.split_first() {
+            let first = (next.first.0, next.first.1.as_slice());
+            if here < first {
+                return false;
+            }
+            self.cuts = rest;
+            if here == first {
+                return true;
+            }
+        }
+        false
     }
 
     fn close(&mut self) -> Result<(), S::Error> {
@@ -418,7 +463,10 @@ impl<S: ChunkSink> Chunker<S> {
         let rows = std::mem::take(&mut self.current);
         self.current_bytes = 0;
         let ordinal = self.descriptors.len() as u32;
-        let chunk = ChunkV1 { ordinal, rows };
+        let chunk = ChunkV1 {
+            ordinal: NO_ORDINAL,
+            rows,
+        };
         let encoded = chunk
             .encode_into(std::mem::take(&mut self.scratch))
             .map_err(|_| LocalError::RowTooLarge {
@@ -426,15 +474,16 @@ impl<S: ChunkSink> Chunker<S> {
             })?;
         let first = &chunk.rows[0];
         let last = &chunk.rows[chunk.rows.len() - 1];
-        self.descriptors.push(ChunkDescriptorV1 {
+        let descriptor = ChunkDescriptorV1 {
             ordinal,
             rows: chunk.rows.len() as u32,
             bytes: encoded.len() as u32,
             first: (first.collection, first.key.clone()),
             last: (last.collection, last.key.clone()),
             digest: ChunkV1::digest_of(&encoded),
-        });
-        let sealed = self.sink.sealed(chunk, &encoded);
+        };
+        let sealed = self.sink.sealed(chunk, &encoded, &descriptor);
+        self.descriptors.push(descriptor);
         self.scratch = encoded;
         sealed
     }
@@ -464,6 +513,7 @@ pub fn export_local<V: OrderedRead>(
         origin,
         represented,
         limits,
+        &[],
         Buffered(Vec::new()),
     )?;
     Ok(LocalCheckpointV1 { manifest, chunks })
@@ -476,13 +526,15 @@ pub fn export_local<V: OrderedRead>(
 ///
 /// `history` is what the view's rows of executed history lie over
 /// ([`GatedView::for_image`](coord_storage::GatedView::for_image)): nothing
-/// for a view that gives every one of them.
+/// for a view that gives every one of them. `cuts` are the chunks of an
+/// earlier image, for this one's to end where they did.
 pub(crate) fn export_into<V: OrderedRead, S: ChunkSink>(
     view: &V,
     history: &HistoryImageV1,
     origin: RecordOrigin,
     represented: LocalJournalSeq,
     limits: &LocalLimits,
+    cuts: &[ChunkDescriptorV1],
     sink: S,
 ) -> Result<(LocalManifestV1, S), S::Error> {
     let fence_before = fence(view).map_err(LocalError::from)?;
@@ -495,6 +547,7 @@ pub(crate) fn export_into<V: OrderedRead, S: ChunkSink>(
     };
     let mut chunker = Chunker {
         target: limits.chunk_target_bytes.max(1),
+        cuts,
         max_chunks: limits.max_chunks.clamp(1, MAX_CHUNKS),
         current: Vec::new(),
         current_bytes: 0,
@@ -537,7 +590,7 @@ fn traverse<V: OrderedRead, S: ChunkSink>(
     view: &V,
     collection: Collection,
     limits: &LocalLimits,
-    chunker: &mut Chunker<S>,
+    chunker: &mut Chunker<'_, S>,
 ) -> Result<(u64, u64), S::Error> {
     let id = collection.id();
     let mut request = ScanRequest::all(limits.page_rows, limits.page_bytes);
@@ -600,7 +653,7 @@ pub fn verify_local(checkpoint: &LocalCheckpointV1) -> Result<(), LocalError> {
 /// valid image until this returns `Ok`.
 pub(crate) fn verify_local_each<E: From<LocalError>>(
     checkpoint: &LocalCheckpointV1,
-    mut each: impl FnMut(&ChunkV1, &[u8]) -> Result<(), E>,
+    mut each: impl FnMut(&ChunkDescriptorV1, &[u8]) -> Result<(), E>,
 ) -> Result<(), E> {
     let manifest = &checkpoint.manifest;
     check_manifest(manifest, checkpoint.chunks.len())?;
@@ -614,7 +667,7 @@ pub(crate) fn verify_local_each<E: From<LocalError>>(
                 ordinal: index as u32,
             })?;
         checks.chunk(chunk, &encoded, descriptor)?;
-        each(chunk, &encoded)?;
+        each(descriptor, &encoded)?;
         scratch = encoded;
     }
     checks.finish(manifest)?;
@@ -687,7 +740,7 @@ impl ChunkChecks {
         descriptor: &ChunkDescriptorV1,
     ) -> Result<(), LocalError> {
         let ordinal = self.next;
-        if chunk.ordinal != ordinal || descriptor.ordinal != ordinal {
+        if descriptor.ordinal != ordinal {
             return Err(LocalError::Chunks);
         }
         let (Some(first), Some(last)) = (chunk.rows.first(), chunk.rows.last()) else {
@@ -708,10 +761,10 @@ impl ChunkChecks {
         self.sealed(chunk)
     }
 
-    /// `chunk`'s ordinal and rows alone: for a chunk whose descriptor was
+    /// `chunk`'s rows alone: for a chunk whose descriptor was
     /// made from its own encoding just now, which agrees by construction.
     pub(crate) fn sealed(&mut self, chunk: &ChunkV1) -> Result<(), LocalError> {
-        if chunk.ordinal != self.next {
+        if chunk.ordinal != NO_ORDINAL {
             return Err(LocalError::Chunks);
         }
         let Some(last) = chunk.rows.last() else {

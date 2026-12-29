@@ -38,7 +38,8 @@
 //!   or a seeded length. Changes inside one directory survive in the
 //!   order they were made, which is what a journaling file system's
 //!   metadata gives; changes in different directories survive
-//!   independently;
+//!   independently. A hard link is an entry like any other, of a file
+//!   another entry has too;
 //! * a file keeps its durable bytes, its volatile bytes, or, seeded, a
 //!   torn prefix of its volatile bytes (for a file truncated in place and
 //!   rewritten, the prefix may be empty).
@@ -133,6 +134,13 @@ pub enum Op {
     Sync {
         /// The path.
         path: String,
+    },
+    /// The file at `from` given the name `to` as well.
+    Link {
+        /// The path it had.
+        from: String,
+        /// The path it has too.
+        to: String,
     },
     /// A directory created at `path`.
     Mkdir {
@@ -799,6 +807,40 @@ impl ImageFs for FaultFs {
             log.clear();
         }
         self.shared.end(n, Op::DirSync { path: show(path) });
+        Ok(())
+    }
+
+    fn hard_link(&self, from: &Path, to: &Path) -> io::Result<()> {
+        if self.shared.halted() {
+            return Ok(());
+        }
+        let (parent, name) = self.shared.tree.lock().unwrap().parent(to)?;
+        let ino = {
+            let tree = self.shared.tree.lock().unwrap();
+            let ino = tree.lookup(from).ok_or_else(not_found)?;
+            if matches!(tree.nodes[ino], Node::Dir { .. }) {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            ino
+        };
+        if self.exists(to) {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        let Begun::Run(n) = self.shared.begin()? else {
+            return Ok(());
+        };
+        self.shared
+            .tree
+            .lock()
+            .unwrap()
+            .change(parent, Change::Insert(name, ino));
+        self.shared.end(
+            n,
+            Op::Link {
+                from: show(from),
+                to: show(to),
+            },
+        );
         Ok(())
     }
 

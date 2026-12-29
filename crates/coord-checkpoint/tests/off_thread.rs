@@ -20,6 +20,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use coord_checkpoint::local::{LocalLimits, export_local};
+use coord_checkpoint::manifest::RowV1;
 use coord_checkpoint::store::LocalCheckpointStore;
 use coord_checkpoint::{BaselineError, ImagePace, LocalBaseline, Written};
 use coord_checkpoint_faultkit as ckit;
@@ -93,6 +94,11 @@ fn open_at(
 
 /// A protocol transition, flushed and materialized.
 fn protocol(domain: &mut Domain, barriers: &mut BarrierAllocator, key: &[u8], value: &[u8]) {
+    change(domain, barriers, key, Some(value));
+}
+
+/// [`protocol`], or the row's deletion.
+fn change(domain: &mut Domain, barriers: &mut BarrierAllocator, key: &[u8], value: Option<&[u8]>) {
     let barrier = barriers.allocate();
     let store = domain.store_mut();
     store
@@ -106,7 +112,7 @@ fn protocol(domain: &mut Domain, barriers: &mut BarrierAllocator, key: &[u8], va
                 updates: vec![StoreUpdate {
                     collection: Collection::ProtocolV1.id(),
                     key: key.to_vec(),
-                    value: Some(value.to_vec()),
+                    value: value.map(<[u8]>::to_vec),
                 }],
             },
         })
@@ -286,6 +292,173 @@ fn a_paced_image_takes_its_time_and_is_the_same_image() {
         "{outcome:?}"
     );
     assert!(started.elapsed() < Duration::from_secs(10));
+}
+
+/// What the image at `pointer` holds, its rows in order.
+fn image_rows(images: &LocalCheckpointStore, pointer: &CheckpointPointerV1) -> Vec<RowV1> {
+    let image = images.load(pointer).expect("the image loads");
+    image.chunks.into_iter().flat_map(|c| c.rows).collect()
+}
+
+/// The rows a publication would image now, exported whole.
+fn rows_now(domain: &Domain) -> Vec<RowV1> {
+    let dir = tempfile::tempdir().unwrap();
+    let images = LocalCheckpointStore::open(dir.path()).unwrap();
+    image_rows(&images, &image_now(domain, &images))
+}
+
+/// An image doesn't write again what the last one holds: a chunk with the
+/// same rows is the same file, whatever was written, deleted or added
+/// around it. It outlives the image it was written for, and a restart reads
+/// what it may share from the image it loads.
+#[test]
+fn an_image_writes_the_chunks_that_changed_and_no_others() {
+    use std::collections::BTreeMap;
+    use std::os::unix::fs::MetadataExt;
+
+    let limits = small_chunks();
+    let mut barriers = BarrierAllocator::new(inc(), BOOT);
+    let mut domain = open(ModelJournal::new(), ModelEngine::new());
+    let mut row = |domain: &mut Domain, i: u32, value: Option<&[u8]>| {
+        change(
+            domain,
+            &mut barriers,
+            format!("row-{i:03}").as_bytes(),
+            value,
+        );
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut images = LocalCheckpointStore::open(dir.path()).unwrap();
+    // Each chunk's inode, and the names it has.
+    let chunks = |pointer: &CheckpointPointerV1| -> BTreeMap<u64, u64> {
+        let hex: String = pointer
+            .checkpoint_id
+            .0
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        std::fs::read_dir(dir.path().join(hex))
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .filter(|entry| entry.file_name().to_str().unwrap().starts_with("chunk-"))
+            .map(|entry| entry.metadata().unwrap())
+            .map(|m| (m.ino(), m.nlink()))
+            .collect()
+    };
+    for i in 0..200u32 {
+        row(&mut domain, i * 4, Some(&[i as u8; 24]));
+    }
+    let publish = |domain: &mut Domain, images: &LocalCheckpointStore| {
+        let pinned = domain.pin_local().unwrap().expect("something new");
+        pinned
+            .write(images, &limits, None)
+            .expect("written")
+            .pointer
+    };
+    let mut last = publish(&mut domain, &images);
+    assert!(chunks(&last).len() > 20);
+
+    // What each round changes, and the most chunks that may be new for it:
+    // those it changed, the one after each, and those of the meta rows and
+    // of the end.
+    type Round = (&'static [(u32, Option<u8>)], usize);
+    let rounds: [Round; 5] = [
+        // Rows after every other.
+        (&[(801, Some(1)), (802, Some(1))], 4),
+        // One overwritten.
+        (&[(400, Some(9))], 4),
+        // One put between two, and one deleted, far apart.
+        (&[(201, Some(2)), (600, None)], 6),
+        // Most of what a chunk held deleted, as a compaction does.
+        (
+            &[(8, None), (12, None), (16, None), (20, None), (24, None)],
+            5,
+        ),
+        // And the first of all.
+        (&[(0, None)], 4),
+    ];
+    for (n, (changes, most)) in rounds.iter().enumerate() {
+        for (i, value) in changes.iter() {
+            row(
+                &mut domain,
+                *i,
+                value.map(|v| [v; 24]).as_ref().map(|v| &v[..]),
+            );
+        }
+        if n == 3 {
+            // A restart: nothing is remembered but what the image says.
+            images = LocalCheckpointStore::open(dir.path()).unwrap();
+            images.load(&last).unwrap();
+        }
+        let next = publish(&mut domain, &images);
+        let (before, after) = (chunks(&last), chunks(&next));
+        let new = after.keys().filter(|ino| !before.contains_key(ino)).count();
+        assert!(
+            new <= *most,
+            "round {n}: {new} of {} chunks new",
+            after.len()
+        );
+        assert!(image_rows(&images, &next) == rows_now(&domain), "round {n}");
+        // The last image goes, and this one keeps its files.
+        assert_eq!(images.reclaim(&next).unwrap(), 1);
+        assert_eq!(
+            chunks(&next).keys().collect::<Vec<_>>(),
+            after.keys().collect::<Vec<_>>()
+        );
+        assert!(chunks(&next).values().all(|names| *names == 1));
+        assert!(image_rows(&images, &next) == rows_now(&domain), "round {n}");
+        last = next;
+    }
+
+    // With the last image gone, every chunk is written.
+    std::fs::remove_dir_all(dir.path()).unwrap();
+    std::fs::create_dir(dir.path()).unwrap();
+    row(&mut domain, 900, Some(b"new"));
+    let whole = publish(&mut domain, &images);
+    assert!(image_rows(&images, &whole) == rows_now(&domain));
+}
+
+/// A chunk that can't be linked is written, and one that was linked though
+/// the call failed is no file to write over: the image it is of is the
+/// baseline.
+#[test]
+fn a_chunk_that_cannot_be_linked_is_written() {
+    let limits = small_chunks();
+    let mut linked = None;
+    // Once to find where the first link is made, and once to fail it.
+    for _ in 0..2 {
+        let (fs, kit) = ckit::FaultFs::new(ckit::FaultPlan::default());
+        let images = LocalCheckpointStore::open_on(Path::new("/images"), fs as Arc<_>).unwrap();
+        let mut barriers = BarrierAllocator::new(inc(), BOOT);
+        let mut domain = open(ModelJournal::new(), ModelEngine::new());
+        for i in 0..64u32 {
+            protocol(
+                &mut domain,
+                &mut barriers,
+                format!("row-{i:03}").as_bytes(),
+                &i.to_be_bytes(),
+            );
+        }
+        let first = domain.publish_local(&images, &limits).unwrap().unwrap();
+        protocol(&mut domain, &mut barriers, b"row-999", b"new");
+        kit.set_plan(ckit::FaultPlan {
+            fail_at: linked,
+            ..ckit::FaultPlan::default()
+        });
+        let expected = rows_now(&domain);
+        let next = domain.publish_local(&images, &limits).unwrap().unwrap();
+        assert!(next.represented > first.represented);
+        assert!(image_rows(&images, &next.pointer) == expected);
+        let log = kit.log();
+        let failed = log
+            .iter()
+            .filter(|op| matches!(op, ckit::Op::Failed))
+            .count();
+        assert_eq!(failed, usize::from(linked.is_some()));
+        let links = |op: &ckit::Op| matches!(op, ckit::Op::Link { .. });
+        assert!(log.iter().filter(|op| links(op)).count() > 3);
+        linked = log.iter().position(links).map(|at| at as u64 + 1);
+    }
 }
 
 /// A crash after the image was written and before its pointer: the
