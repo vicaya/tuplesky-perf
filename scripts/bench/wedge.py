@@ -7,7 +7,7 @@ a = argparse.Namespace(voters=5, profile="replay", workers=0, server_cpus="0-2",
                        warmup=1, mix="put=100", keyspace=1000, hot_keys=3, value_bytes=32, disks=None)
 state = pathlib.Path("/dev/shm/wedge"); out.mkdir(parents=True, exist_ok=True)
 subprocess.run(["rm", "-rf", str(state)]); state.mkdir(parents=True)
-side = lab.TupleSky(bins, {"runtime.worker_threads": "0"}); side.up(a, state)
+side = lab.TupleSky(bins, {}); side.up(a, state)
 def shape():
     rows = []
     for i in range(1, 6):
