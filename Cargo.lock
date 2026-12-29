@@ -982,6 +982,7 @@ dependencies = [
  "coord-types",
  "imbl",
  "loom",
+ "lz4_flex",
  "postcard",
  "serde",
  "tempfile",

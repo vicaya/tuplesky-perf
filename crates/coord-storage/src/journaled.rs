@@ -4972,6 +4972,7 @@ fn project<E: LocalEngine>(
             }
             // Intake order is the record's journal sequence, the one the
             // stamp takes below.
+            crate::lowering::poc::record(record);
             lowered.lower_record(
                 &WithRecovery::new(&tx, &*recovery),
                 &mut assigner,

@@ -12,6 +12,7 @@ publish.workspace = true
 role = "production"
 
 [dependencies]
+lz4_flex = { version = "*", default-features = false, features = ["std"] }
 coord-types.workspace = true
 coord-core.workspace = true
 coord-store-api.workspace = true

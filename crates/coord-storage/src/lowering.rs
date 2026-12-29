@@ -383,6 +383,9 @@ impl Lowered {
             Mode::Diverting => {}
             Mode::MemoryOnly => return,
         }
+        if self.mode == Mode::Diverting && poc::history(&update) {
+            return;
+        }
         let place = self.writes.len();
         let rows = match self.at.iter().position(|(c, _)| *c == update.collection) {
             Some(i) => &mut self.at[i].1,
@@ -407,6 +410,101 @@ impl Lowered {
     /// once, with its last value, where it was first written.
     pub fn updates(&self) -> &[StoreUpdate] {
         &self.writes
+    }
+}
+
+/// PoC: what each part of a command's bytes is, and what goes if a part does.
+pub mod poc {
+    use super::*;
+    use std::sync::{Mutex, OnceLock};
+
+    fn on(name: &str) -> bool {
+        std::env::var_os(name).is_some()
+    }
+
+    struct Segments {
+        buffer: Vec<u8>,
+        positions: usize,
+        next: u64,
+    }
+    static SEGMENTS: Mutex<Segments> = Mutex::new(Segments { buffer: Vec::new(), positions: 0, next: 0 });
+
+    /// Whether `update` is executed history that leaves the projection:
+    /// dropped under COORD_POC_NOHIST, written to segments of 4,096
+    /// positions under COORD_POC_SEG=DIR.
+    pub fn history(update: &StoreUpdate) -> bool {
+        static MODE: OnceLock<(bool, Option<String>)> = OnceLock::new();
+        let (drop, dir) = MODE.get_or_init(|| (on("COORD_POC_NOHIST"), std::env::var("COORD_POC_SEG").ok()));
+        let c = update.collection;
+        if (!*drop && dir.is_none())
+            || !(c == Collection::PayloadV1.id() || c == Collection::ExecutionV1.id() || c == Collection::DecidedV1.id())
+        {
+            return false;
+        }
+        if let Some(dir) = dir {
+            let mut s = SEGMENTS.lock().unwrap();
+            // Without the key: a position's parts stand in its order.
+            s.buffer.extend_from_slice(update.value.as_deref().unwrap_or_default());
+            s.positions += usize::from(c == Collection::ExecutionV1.id());
+            if s.positions >= 4096 {
+                let bytes = std::mem::take(&mut s.buffer);
+                s.positions = 0;
+                s.next += 1;
+                let path = format!("{dir}/{}-{}.seg", std::process::id(), s.next);
+                std::thread::spawn(move || {
+                    use std::io::Write as _;
+                    let bytes = if on("COORD_POC_SEG_LZ4") { lz4_flex::compress(&bytes) } else { bytes };
+                    let mut f = std::fs::File::create(path).unwrap();
+                    f.write_all(&bytes).unwrap();
+                    f.sync_all().unwrap();
+                });
+            }
+        }
+        true
+    }
+
+    #[derive(Default)]
+    struct Count {
+        commands: u64,
+        records: u64,
+        encoded: u64,
+        parts: std::collections::BTreeMap<(&'static str, u16), (u64, u64, u64)>,
+        said: u64,
+    }
+    static COUNT: Mutex<Option<Count>> = Mutex::new(None);
+
+    /// Count what `record` carries, by collection.
+    pub fn record(record: &coord_journal_api::JournalRecordV1) {
+        use coord_journal_api::record::RecordBody;
+        static ON: OnceLock<bool> = OnceLock::new();
+        if !*ON.get_or_init(|| on("COORD_POC_COUNT")) {
+            return;
+        }
+        let mut guard = COUNT.lock().unwrap();
+        let n = guard.get_or_insert_with(Count::default);
+        n.records += 1;
+        n.encoded += record.encoded_len().unwrap_or(0) as u64;
+        let kind = match record.body() {
+            RecordBody::ProtocolTransition { .. } => "protocol",
+            RecordBody::ApplicationOutcome { .. } => { n.commands += 1; "execution" }
+            RecordBody::ApplicationGroup { outcomes, .. } => { n.commands += outcomes.len() as u64; "execution" }
+            _ => "other",
+        };
+        for u in record.body().updates() {
+            let e = n.parts.entry((kind, u.collection.0)).or_default();
+            e.0 += 1;
+            e.1 += u.key.len() as u64;
+            e.2 += u.value.as_ref().map_or(0, Vec::len) as u64;
+        }
+        if n.commands >= n.said + 20_000 {
+            n.said = n.commands;
+            let c = n.commands as f64;
+            eprintln!("poc-count commands {} records {:.2} encoded {:.0} B a command", n.commands, n.records as f64 / c, n.encoded as f64 / c);
+            for ((kind, id), (rows, key, value)) in &n.parts {
+                let name = Collection::ALL.iter().find(|x| x.id().0 == *id).map_or("?", |x| x.name());
+                eprintln!("poc-count {kind:10} {name:20} rows {:.2} key {:.0} value {:.0}", *rows as f64 / c, *key as f64 / c, *value as f64 / c);
+            }
+        }
     }
 }
 
