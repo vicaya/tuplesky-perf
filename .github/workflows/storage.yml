@@ -1,7 +1,7 @@
-name: storage-poc
+name: own-disks-poc
 on:
   push:
-    branches: [perf/storage]
+    branches: [perf/nodes]
 permissions:
   contents: read
   actions: read
@@ -9,25 +9,10 @@ env:
   CARGO_INCREMENTAL: "0"
   ETCD_VERSION: "3.7.5"
 jobs:
-  build:
-    strategy:
-      matrix: {arch: [x86_64, aarch64]}
-    runs-on: ${{ matrix.arch == 'x86_64' && 'ubuntu-24.04' || 'ubuntu-24.04-arm' }}
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
-      - run: rustup show active-toolchain || rustup toolchain install
-      - run: |
-          mkdir -p "$RUNNER_TEMP/bin"
-          scripts/build/pgo.sh "$RUNNER_TEMP/bin"
-          cp target/release/{coord-harness,coord-wan-bench} "$RUNNER_TEMP/bin/"; rm -f "$RUNNER_TEMP"/bin/*.profdata; strip --strip-debug "$RUNNER_TEMP"/bin/*
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        with: {name: "pipe-${{ matrix.arch }}", path: "${{ runner.temp }}/bin"}
   measure:
-    needs: build
     strategy:
       fail-fast: false
-      matrix: {arch: [x86_64, aarch64], n: [1, 2, 3, 4, 5, 6, 7, 8], exclude: [{arch: aarch64, n: 6}, {arch: aarch64, n: 7}, {arch: aarch64, n: 8}]}
+      matrix: {arch: [x86_64, aarch64], n: [1, 2, 3, 4], exclude: [{arch: aarch64, n: 3}, {arch: aarch64, n: 4}]}
     runs-on: ${{ matrix.arch == 'x86_64' && 'ubuntu-24.04' || 'ubuntu-24.04-arm' }}
     timeout-minutes: 200
     steps:
@@ -35,7 +20,7 @@ jobs:
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
         with: {go-version-file: adapters/kine/go.mod, cache-dependency-path: adapters/kine/go.sum}
       - run: |
-          cd "$RUNNER_TEMP"; gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "pipe-${{ matrix.arch }}" --dir bin/a; chmod +x bin/a/*
+          cd "$RUNNER_TEMP"; gh run download 52460193115 --repo "$GITHUB_REPOSITORY" --name "pipe-${{ matrix.arch }}" --dir bin/a; chmod +x bin/a/*
           file=etcd-v$ETCD_VERSION-linux-${{ matrix.arch == 'x86_64' && 'amd64' || 'arm64' }}.tar.gz
           curl -fsSLO --retry 5 "https://github.com/etcd-io/etcd/releases/download/v$ETCD_VERSION/$file"
           mkdir bin/etcd && tar -xzf "$file" -C bin/etcd --strip-components=1
@@ -47,13 +32,24 @@ jobs:
       - run: |
           lscpu | sed -n 's/^Model name: *//p' | tee "$RUNNER_TEMP/cpu"; lsblk -o NAME,SIZE,ROTA,MODEL,MOUNTPOINT; df -h "$RUNNER_TEMP"; b=$RUNNER_TEMP/bin; w=runtime.worker_threads=0; L=COORD_POC_LAZY_AFTER=2500,COORD_POC_LAZY
           l() { echo "journal.projection_durable_ms=$1,journal.projection_durable_commits=100000,journal.projection_durable_records=65536"; }
+          sudo apt-get install -y --no-install-recommends fio >/dev/null
+          # A disk for each voter: in memory, 1 ms a flush, 3,000 writes/s and 125 MB/s.
+          echo +io | sudo tee /sys/fs/cgroup/cgroup.subtree_control; sudo mkdir -p /sys/fs/cgroup/nodes
+          for i in 1 2 3 4 5; do
+            scripts/bench/slow-disk.sh up "/mnt/voter/$i" 1 4G; sudo mount -o remount,discard "/mnt/voter/$i"
+            dev=$(lsblk -dno MAJ:MIN "$(findmnt -no SOURCE "/mnt/voter/$i")" | tr -d ' ')
+            echo "$dev wiops=3000 wbps=125000000 riops=3000 rbps=125000000" | sudo tee -a /sys/fs/cgroup/nodes/io.max
+          done
+          cat /sys/fs/cgroup/nodes/io.max; echo $$ | sudo tee /sys/fs/cgroup/nodes/cgroup.procs
+          for o in "4k 32" "1M 8"; do set -- $o; fio --name=p --filename=/mnt/voter/1/fio --size=512M --rw=randwrite --bs=$1 --iodepth=$2 --direct=1 --ioengine=libaio --time_based --runtime=8 | grep -E "IOPS|clat.*avg"; done; rm /mnt/voter/1/fio
+          export LAB_DEVICES='dm-[0-9]+'
           lab() { name=$1; shift; echo "== $name"; python3 scripts/bench/lab.py --out "$RUNNER_TEMP/lab/$name" --rounds 2 --server-cpus 0-2 --client-cpus 3 \
-            --keyspace 10000 --hot-keys 16 --value-bytes 256 --state "$RUNNER_TEMP/state" --side "old@$w,journal.projection_durable_ms=100,journal.projection_durable_commits=64,journal.projection_durable_records=4096,COORD_POC_NOTURN=1,COORD_POC_PACE_KB=0=$b/a" --side "oldimg@$w,journal.projection_durable_ms=100,journal.projection_durable_commits=64,journal.projection_durable_records=4096,COORD_POC_NOTURN=1,COORD_POC_PACE_KB=0,COORD_POC_IMAGE_MBS=16=$b/a" --side "pace@$w,COORD_POC_NOTURN=1=$b/a" --side "turn@$w,COORD_POC_PACE_KB=0=$b/a" --side "both@$w,COORD_POC_X=1=$b/a" --side "img32@$w,COORD_POC_IMAGE_MBS=32=$b/a" --side "img16@$w,COORD_POC_IMAGE_MBS=16=$b/a" --side "etcd=$b/etcd" "$@" || true; cat "$RUNNER_TEMP/lab/$name/table.md"; }
+            --keyspace 10000 --hot-keys 16 --value-bytes 256 --state "$RUNNER_TEMP/state" --disks /mnt/voter --side "old@$w,journal.projection_durable_ms=100,journal.projection_durable_commits=64,journal.projection_durable_records=4096,COORD_POC_NOTURN=1,COORD_POC_PACE_KB=0=$b/a" --side "ms2000@$w,COORD_POC_NOTURN=1,COORD_POC_PACE_KB=0=$b/a" --side "noturn@$w,COORD_POC_NOTURN=1,COORD_POC_IMAGE_MBS=16=$b/a" --side "all@$w,COORD_POC_IMAGE_MBS=16=$b/a" --side "etcd=$b/etcd" "$@" || true; cat "$RUNNER_TEMP/lab/$name/table.md"; df -h /dev/shm | tail -1; free -m | sed -n 2p; }
           mkdir -p "$RUNNER_TEMP/lab"; cp "$RUNNER_TEMP/cpu" "$RUNNER_TEMP/lab/"
-          lab writes-30 --callers 30 --ops 260000 --mix put=50,contended=50
-          lab mixed-30 --callers 30 --ops 300000
-          lab writes-120 --callers 120 --ops 300000 --mix put=50,contended=50
-          lab mixed-120 --callers 120 --ops 360000
+          lab writes-30 --callers 30 --ops 200000 --mix put=50,contended=50
+          lab mixed-30 --callers 30 --ops 240000
+          lab writes-120 --callers 120 --ops 240000 --mix put=50,contended=50
+          lab mixed-120 --callers 120 --ops 280000
       - if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with: {name: "lab-${{ matrix.arch }}-${{ matrix.n }}", path: "${{ runner.temp }}/lab"}

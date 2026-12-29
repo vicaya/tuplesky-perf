@@ -88,7 +88,7 @@ def disks():
     t = [0] * 5
     for l in open("/proc/diskstats"):
         f = l.split()
-        if re.fullmatch(r"(sd|vd)[a-z]+|nvme\d+n\d+", f[2]):
+        if re.fullmatch(os.environ.get("LAB_DEVICES", r"(sd|vd)[a-z]+|nvme\d+n\d+"), f[2]):
             for i, v in enumerate((int(f[7]), int(f[9]) / 2048, int(f[10]), int(f[12]), int(f[18]) if len(f) > 18 else 0)):
                 t[i] += v
     return t
