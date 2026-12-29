@@ -1,18 +1,18 @@
-name: frame log model 2
+name: frame log model 3
 on:
   push:
     branches: [perf/frame-log-model2]
 permissions:
   contents: read
 concurrency:
-  group: frame-log-model2
+  group: frame-log-model3
   cancel-in-progress: true
 jobs:
   bound:
     strategy:
       fail-fast: false
       matrix:
-        name: ["frame-frontier","frame-reads","frame-reads-end","frame-reads-collector","frame-catch-up","frame-five-learn"]
+        name: ["frame-slow","frame-fast","frame-learn","frame-learn-fast","frame-genesis","frame-fast-crash","frame-crashes","frame-fast-ballots","frame-frontier","frame-five-one","frame-five-fast","frame-reads","frame-reads-end","frame-reads-collector","frame-catch-up","frame-fast-three","frame-five-learn","frame-five-slow","frame-five-two","frame-reads-two","frame-slow-ballots"]
     runs-on: ubuntu-24.04
     timeout-minutes: 350
     steps:
