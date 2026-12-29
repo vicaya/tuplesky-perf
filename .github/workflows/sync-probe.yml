@@ -1,0 +1,26 @@
+name: sync-probe
+on:
+  push:
+    branches: [perf/sync]
+permissions:
+  contents: read
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+        n: [1, 2, 3]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+      - name: probe
+        run: |
+          lscpu | grep "Model name"; df -hT . | cat; findmnt -no SOURCE,OPTIONS -T . ; lsblk -o NAME,SIZE,MOUNTPOINT,SCHED | cat
+          gcc -O2 -pthread -o sync scratch-sync/sync.c
+          run() { for size in 2000 30000 200000; do for other in "0 0" "75 0" "75 1"; do for m in falloc zero falloc zero; do ./sync "$1" $m $size $other 4 "$2"; done; done; done; }
+          mkdir -p d; echo "== runner disk"; run d 0
+          sudo modprobe dm-delay || { sudo apt-get update -qq; sudo apt-get install -y -qq "linux-modules-extra-$(uname -r)"; sudo modprobe dm-delay; }
+          scripts/bench/slow-disk.sh up "$PWD/slow" 5 3G
+          echo "== 5 ms flush disk"; mount | grep slow; run "$PWD/slow" 0
