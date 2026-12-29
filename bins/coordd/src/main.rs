@@ -796,6 +796,8 @@ fn seed_digest_maps() {
 
 fn main() -> ExitCode {
     seed_digest_maps();
+    let poc = |name: &str| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    coord_consensus::frame_poc::set(poc("POC_FRAMES"), poc("POC_LAZY"));
     let cli = Cli::parse();
     let text = match std::fs::read_to_string(&cli.config) {
         Ok(t) => t,

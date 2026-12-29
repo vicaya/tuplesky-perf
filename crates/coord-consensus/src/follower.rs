@@ -893,6 +893,7 @@ pub struct Follower {
     kept_bound: usize,
     /// Relayed payloads kept for want of room.
     relayed_kept: u64,
+    poc: crate::frame_poc::Following,
     /// Kept payloads taken as the room came, with no ask.
     relayed_kept_taken: u64,
 }
@@ -1101,6 +1102,7 @@ impl Follower {
             kept_bytes: 0,
             kept_bound: MAX_KEPT_RELAYED_BYTES,
             relayed_kept: 0,
+            poc: Default::default(),
             relayed_kept_taken: 0,
             catch_up: CatchUp::default(),
             diverged: None,
@@ -1429,6 +1431,7 @@ impl Follower {
             kept_bytes: 0,
             kept_bound: MAX_KEPT_RELAYED_BYTES,
             relayed_kept: 0,
+            poc: Default::default(),
             relayed_kept_taken: 0,
             catch_up: CatchUp::default(),
             diverged: None,
@@ -2346,8 +2349,15 @@ impl Follower {
     /// vote or adoption it made a fact, and the pass it ends in is made
     /// only if that command is one it would commit. Any other event makes
     /// its own pass, and the next one, full. See [`Follower::learn`].
-    pub fn step_storage(&mut self, events: Vec<StorageEvent>) -> Vec<Effect> {
+    pub fn step_storage(&mut self, mut events: Vec<StorageEvent>) -> Vec<Effect> {
         let mut effects = Vec::new();
+        if self.poc.active {
+            events.retain(|event| !self.poc_storage(event));
+            effects.extend(self.release());
+            if events.is_empty() {
+                return effects;
+            }
+        }
         self.learn_touched = None;
         self.learn_scope = Some(LearnScope::Storage);
         for event in events {
@@ -2457,6 +2467,84 @@ impl Follower {
             frame_batches: self.frame_batches,
             frame_adoptions: self.frame_adoptions,
         }
+    }
+
+    /// THROWAWAY: take a frame whole: one row, one barrier, one
+    /// acknowledgement.
+    fn on_command_frame(
+        &mut self,
+        from: ReplicaId,
+        ballot: Ballot,
+        at: (u64, u64),
+        before: Digest32,
+        entries: Vec<crate::frame_poc::FrameEntry>,
+        bytes: &[u8],
+    ) -> Vec<Effect> {
+        if from != self.config.quorum.leader() || ballot != self.config.quorum.ballot() {
+            return Vec::new();
+        }
+        if !self.poc.active {
+            self.poc.active = true;
+            self.poc.log = crate::frame_poc::Log::at(at.0, at.1);
+            self.poc.digest.0 = before;
+            self.poc.lazy = crate::frame_poc::is_lazy(
+                self.config.identity.replica,
+                from,
+                &self.config.identity.voters,
+            );
+        }
+        self.poc
+            .early
+            .insert(at.0, (at.1, before, entries, bytes.to_vec()));
+        let mut effects = Vec::new();
+        while let Some((position, before, entries, bytes)) =
+            self.poc.early.remove(&self.poc.log.next().0)
+        {
+            let (_, due) = self.poc.log.next();
+            assert_eq!((position, before), (due, self.poc.digest.0), "a frame off the chain");
+            self.poc.digest.0 = crate::frame_poc::chained(&before, &bytes);
+            let (Some(boot), Some(barrier)) = (self.boot, self.allocate()) else {
+                return effects;
+            };
+            let end = self.poc.log.take(entries, barrier);
+            effects.push(Effect::Persist(PersistBatch {
+                barrier,
+                base: None,
+                updates: alloc::vec![crate::frame_poc::row(position, bytes)],
+            }));
+            let context = self.ballots.context(boot, ballot, LocalJournalSeq::ZERO);
+            if let Some(outbox) = self.outbox.as_mut() {
+                outbox.publish(PendingSend {
+                    context,
+                    requires: alloc::vec![barrier],
+                    to: PeerId {
+                        replica: from,
+                        incarnation: ReplicaIncarnation::ZERO,
+                    },
+                    frame: ProtocolMessage::FrameAccept { ballot, end }.encode(),
+                });
+            }
+        }
+        effects.extend(self.release());
+        effects
+    }
+
+    /// THROWAWAY: whether `event` is of a frame's batch, taken here.
+    fn poc_storage(&mut self, event: &StorageEvent) -> bool {
+        let (StorageEvent::JournalDurable { .. }, Some(barrier)) = (event, event.barrier()) else {
+            return false;
+        };
+        if !self.poc.log.waits_on(&barrier) {
+            return false;
+        }
+        if let Some(outbox) = self.outbox.as_mut() {
+            outbox.observe(event);
+        }
+        self.poc.log.landed(&barrier);
+        if self.poc.lazy {
+            self.poc.log.drop_decided();
+        }
+        true
     }
 
     /// Replay the messages held for the ballot just synchronized.
@@ -3241,6 +3329,12 @@ impl Follower {
             return (self.catch_up.durable && self.table.phase_of(&command) == Some(Phase::Commit))
                 .then_some(command);
         }
+        if self.poc.active
+            && !self.poc.lazy
+            && let Some(next) = self.poc.log.ready(self.learner.executed_through())
+        {
+            return Some(next);
+        }
         let next = self
             .learner
             .next_executable(&self.table, |c| self.history.adopted.number_of(c))
@@ -3974,6 +4068,11 @@ impl Follower {
 
     /// The durable payload of an initialized command.
     pub fn payload(&self, command: &CommandId) -> Option<&PayloadRecordV1> {
+        if self.poc.active
+            && let Some(payload) = self.poc.log.payload(command)
+        {
+            return Some(payload);
+        }
         self.history.payloads.get(command)
     }
 
@@ -4057,6 +4156,9 @@ impl Follower {
     /// This replica's journal holds its executions through `position`
     /// (task-d90): those may now be forgotten, in their turn.
     pub fn executions_durable_through(&mut self, position: ExecutionPosition) {
+        if self.poc.active {
+            return;
+        }
         forgetting::executions_durable_through(&mut self.table, &self.learner, position);
     }
 
@@ -4072,6 +4174,15 @@ impl Follower {
         command: CommandId,
         outcome: &AppliedOutcome,
     ) -> Result<Vec<Effect>, LearnError> {
+        if self.poc.active && self.poc.log.executed(&command).is_some() {
+            let result = self.learner.established_in_order(
+                command,
+                self.config.identity.epoch,
+                self.config.quorum.ballot(),
+                outcome,
+            )?;
+            return Ok(alloc::vec![Effect::Established(result)]);
+        }
         let result = self.learner.established(
             &mut self.table,
             command,
@@ -4178,7 +4289,8 @@ impl Follower {
     /// counted as unanswered and could end the probe that a restarted
     /// voter's catch-up depends on.
     pub fn can_ask_catch_up(&self) -> bool {
-        self.boot.is_some()
+        !self.poc.active
+            && self.boot.is_some()
             && self.outbox.is_some()
             && self.halted.is_none()
             && self.diverged.is_none()
@@ -5199,6 +5311,15 @@ impl Follower {
         if from != self.config.quorum.leader() || ballot != self.config.quorum.ballot() {
             return Vec::new();
         }
+        if self.poc.active {
+            self.poc.log.commit(through + 1);
+            if self.poc.lazy {
+                self.poc.log.drop_decided();
+            }
+            if !self.table.holds_unexecuted() {
+                return Vec::new();
+            }
+        }
         if self.leader_committed.is_none_or(|known| through > known) {
             self.leader_committed = Some(through);
             self.learn();
@@ -5655,6 +5776,9 @@ impl Follower {
 
     fn admit(&mut self, frame: &[u8], admission: AdmissionFacts) -> Vec<Effect> {
         self.admitted = None;
+        if self.poc.active {
+            return Vec::new();
+        }
         if self.boot.is_none() {
             return Vec::new();
         }
@@ -7553,8 +7677,23 @@ impl Follower {
                 }
                 out
             }
+            ProtocolMessage::CommandFrame {
+                ballot,
+                first,
+                position,
+                before,
+                entries,
+            } => self.on_command_frame(
+                from.replica,
+                ballot,
+                (first, position),
+                before,
+                entries,
+                frame,
+            ),
             // The runtime's to record, not the machine's (task-d27).
-            ProtocolMessage::LeaderReply { .. }
+            ProtocolMessage::FrameAccept { .. }
+            | ProtocolMessage::LeaderReply { .. }
             | ProtocolMessage::Refused { .. }
             | ProtocolMessage::FloorReadiness { .. }
             // The runtime answers a read confirmation from the promise it

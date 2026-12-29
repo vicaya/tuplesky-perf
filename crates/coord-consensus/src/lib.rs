@@ -137,6 +137,8 @@ pub mod digest;
 pub mod feature;
 pub mod floor;
 pub mod follower;
+#[allow(missing_docs)]
+pub mod frame_poc;
 mod forgetting;
 pub mod graph;
 pub mod handoff;

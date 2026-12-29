@@ -1309,6 +1309,12 @@ impl<'a> Assigner<'a> {
                 writes.extend(self.move_decided(&command, position, read)?);
                 return Ok(Assigned::Writes(writes));
             }
+            if coord_consensus::frame_poc::mode() != 0 {
+                // THROWAWAY: its payload is in its frame's row, and its
+                // order is its position.
+                self.delta.execute((prefix(&command), position.get()));
+                return Ok(Assigned::Writes(vec![row]));
+            }
             return Err(EngineError::new(
                 ErrorClass::Corrupt,
                 format!(

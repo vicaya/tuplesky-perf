@@ -18,7 +18,7 @@ on:
         description: "Rounds of every side at each condition"
         default: "3"
   push:
-    branches: ["claude/youthful-hawking-ewpc68"]
+    branches: ["perf/frame"]
     paths: [".github/workflows/perf-lab.yml"]
 
 permissions:
@@ -45,7 +45,7 @@ jobs:
       fail-fast: false
       matrix:
         arch: [x86_64, aarch64]
-        side: [base, head, head-pgo]
+        side: [head-pgo]
     runs-on: ${{ matrix.arch == 'x86_64' && 'ubuntu-24.04' || 'ubuntu-24.04-arm' }}
     timeout-minutes: 60
     steps:
@@ -86,12 +86,15 @@ jobs:
       # say which: several shards, each naming its own, cover both.
       matrix:
         arch: [x86_64]
-        limit: [cpu, storage, network]
-        shard: [1, 2, 3]
+        limit: [cpu, few]
+        shard: [1, 2, 3, 4, 5, 6]
         include:
+          - { arch: x86_64, limit: disk, shard: 1 }
+          - { arch: x86_64, limit: disk, shard: 2 }
+          - { arch: x86_64, limit: disk, shard: 3 }
           - { arch: aarch64, limit: cpu, shard: 1 }
-          - { arch: aarch64, limit: storage, shard: 1 }
-          - { arch: aarch64, limit: network, shard: 1 }
+          - { arch: aarch64, limit: few, shard: 1 }
+          - { arch: aarch64, limit: disk, shard: 1 }
     runs-on: ${{ matrix.arch == 'x86_64' && 'ubuntu-24.04' || 'ubuntu-24.04-arm' }}
     timeout-minutes: 60
     steps:
@@ -111,7 +114,7 @@ jobs:
       - name: Fetch etcd and build its client
         run: |
           cd "$RUNNER_TEMP/bin"
-          for side in base head head-pgo; do mv perf-lab-bin-$side-${{ matrix.arch }} $side; done
+          for side in head-pgo; do mv perf-lab-bin-$side-${{ matrix.arch }} $side; done
           chmod +x */coord*
           release=https://github.com/etcd-io/etcd/releases/download/v$ETCD_VERSION
           file=etcd-v$ETCD_VERSION-linux-${{ matrix.arch == 'x86_64' && 'amd64' || 'arm64' }}.tar.gz
@@ -126,7 +129,7 @@ jobs:
           lscpu | head -n 30
           cat /sys/kernel/mm/transparent_hugepage/enabled
           sudo sysctl -w net.core.rmem_max=16777216 net.core.wmem_max=16777216
-          if [ ${{ matrix.limit }} != cpu ]; then
+          if [ ${{ matrix.limit }} = disk ]; then
             sudo modprobe sch_netem && sudo modprobe dm-delay || {
               sudo apt-get update -q
               sudo apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)"
@@ -139,11 +142,13 @@ jobs:
           bin=$RUNNER_TEMP/bin
           lab() { # NAME, then lab.py's arguments
             name=$1; shift
+            w=runtime.worker_threads=0
             echo "== ${{ matrix.limit }} $name ($MODEL)"
             python3 scripts/bench/lab.py --out "$RUNNER_TEMP/lab/$name" --rounds "$ROUNDS" \
               --server-cpus 0-2 --client-cpus 3 \
-              --side "alpha2=$bin/base" --side "head@runtime.worker_threads=0=$bin/head" \
-              --side "head-pgo@runtime.worker_threads=0=$bin/head-pgo" --side "etcd=$bin/etcd" "$@" \
+              --side "m0@$w=$bin/head-pgo" --side "m1@$w,POC_FRAMES=1=$bin/head-pgo" \
+              --side "m2@$w,POC_FRAMES=2=$bin/head-pgo" --side "m2l2@$w,POC_FRAMES=2,POC_LAZY=2=$bin/head-pgo" \
+              --side "etcd=$bin/etcd" "$@" \
               || { echo "$name has a round without a reading"; failed=1; }
             { echo "### ${{ matrix.limit }}: $name — $MODEL"; echo; cat "$RUNNER_TEMP/lab/$name/table.md" || true; echo; } \
               | tee -a "$RUNNER_TEMP/lab/summary.md" >> "$GITHUB_STEP_SUMMARY"
@@ -152,32 +157,20 @@ jobs:
           mkdir -p "$RUNNER_TEMP/lab"
           case ${{ matrix.limit }} in
             cpu)
-              lab mixed-30 --callers 30 --ops 40000
-              lab mixed-120 --callers 120 --ops 50000
-              lab writes-30 --callers 30 --ops 40000 --mix put=100
               lab writes-120 --callers 120 --ops 50000 --mix put=100
+              lab mixed-120 --callers 120 --ops 50000
+              ;;
+            few)
+              lab writes-30 --callers 30 --ops 40000 --mix put=100
+              lab mixed-30 --callers 30 --ops 40000
+              lab mixed-5 --callers 5 --ops 10000 --warmup 500
               lab mixed-1 --callers 1 --ops 3000 --warmup 200
               ;;
-            storage)
+            disk)
               disk="$RUNNER_TEMP/state"
-              lab mixed-30-disk --callers 30 --ops 30000 --state "$disk"
               lab writes-120-disk --callers 120 --ops 40000 --mix put=100 --state "$disk"
-              lab mixed-1-disk --callers 1 --ops 2000 --warmup 200 --state "$disk"
-              # A disk of its own for each server, as on separate hosts: on one
-              # they would share, a server's flush would wait for the others'.
               for i in 1 2 3 4 5; do scripts/bench/slow-disk.sh up "$RUNNER_TEMP/slow/$i" 5 1G; done
-              slow="--disks $RUNNER_TEMP/slow"
-              lab mixed-30-flush5 --callers 30 --ops 15000 $slow
-              lab mixed-120-flush5 --callers 120 --ops 40000 $slow
-              lab writes-120-flush5 --callers 120 --ops 30000 --mix put=100 $slow
-              lab mixed-1-flush5 --callers 1 --ops 500 --warmup 50 $slow
-              ;;
-            network)
-              lab mixed-30-rtt40 --callers 30 --ops 6000 --warmup 500 --rtt-ms 40
-              lab mixed-120-rtt40 --callers 120 --ops 20000 --rtt-ms 40
-              lab writes-120-rtt40 --callers 120 --ops 15000 --mix put=100 --rtt-ms 40
-              lab mixed-120-rtt5 --callers 120 --ops 40000 --rtt-ms 5
-              lab mixed-120-rtt40-loss --callers 120 --ops 15000 --rtt-ms 40 --loss 0.1%
+              lab writes-120-flush5 --callers 120 --ops 25000 --mix put=100 --disks "$RUNNER_TEMP/slow"
               ;;
           esac
           cat "$RUNNER_TEMP/lab/summary.md"

@@ -448,6 +448,26 @@ pub enum ProtocolMessage {
         /// The proposals, in sequence-number order.
         proposals: Vec<FramedProposal>,
     },
+    /// THROWAWAY: a frame decided whole.
+    CommandFrame {
+        /// Ballot.
+        ballot: Ballot,
+        /// Its first command's sequence number.
+        first: u64,
+        /// The position its first command executes at.
+        position: u64,
+        /// The chain's digest before it.
+        before: Digest32,
+        /// The commands, in order.
+        entries: Vec<crate::frame_poc::FrameEntry>,
+    },
+    /// THROWAWAY: every frame command below `end` is accepted durably.
+    FrameAccept {
+        /// Ballot.
+        ballot: Ballot,
+        /// Exclusive.
+        end: u64,
+    },
 }
 
 /// One proposal in a [`ProtocolMessage::ProposalFrame`] (task-d102): a
@@ -595,6 +615,8 @@ impl ProtocolMessage {
             | ProtocolMessage::FeatureActivated { .. }
             | ProtocolMessage::FeatureHeld { .. }
             | ProtocolMessage::ProposalFrame { .. }
+            | ProtocolMessage::CommandFrame { .. }
+            | ProtocolMessage::FrameAccept { .. }
             | ProtocolMessage::Sync(_) => None,
         }
     }
@@ -620,7 +642,9 @@ impl ProtocolMessage {
     /// kinds itself before its machine does can leave a frame undecoded
     /// for the machine, which decodes it once.
     pub fn is_proposal_frame(bytes: &[u8]) -> bool {
-        bytes.first() == Some(&PROPOSAL_FRAME_INDEX)
+        bytes
+            .first()
+            .is_some_and(|i| (PROPOSAL_FRAME_INDEX..=PROPOSAL_FRAME_INDEX + 2).contains(i))
     }
 }
 

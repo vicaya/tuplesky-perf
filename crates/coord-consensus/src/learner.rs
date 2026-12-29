@@ -481,6 +481,20 @@ impl Learner {
             .map(|(_, c)| c)
     }
 
+    /// THROWAWAY: [`Learner::established`] of a frame's command, whose
+    /// order is its frame's.
+    pub(crate) fn established_in_order(
+        &mut self,
+        command: CommandId,
+        epoch: ConfigurationEpoch,
+        ballot: Ballot,
+        outcome: &AppliedOutcome,
+    ) -> Result<EstablishedResult, LearnError> {
+        let position = self.next_position(outcome.position)?;
+        self.execute(command, (epoch, ballot), position, Vec::new(), outcome)
+            .map_err(LearnError::Establish)
+    }
+
     /// Seal the materializer's outcome for `command` into an established
     /// result, marking the command executed at the next position.
     pub fn established(

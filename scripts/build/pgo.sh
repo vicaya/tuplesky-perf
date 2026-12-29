@@ -43,7 +43,9 @@ if [ -z "$profile" ]; then
   train() {
     python3 scripts/bench/lab.py --out "$work/run" --state "$work/state" --rounds 1 \
       --side "coordd@LD_PRELOAD=$work/exit.so=$work/bin" \
-      --side "coordd@LD_PRELOAD=$work/exit.so,runtime.worker_threads=0=$work/bin" "$@"
+      --side "coordd@LD_PRELOAD=$work/exit.so,runtime.worker_threads=0=$work/bin" \
+      --side "coordd@LD_PRELOAD=$work/exit.so,runtime.worker_threads=0,POC_FRAMES=1=$work/bin" \
+      --side "coordd@LD_PRELOAD=$work/exit.so,runtime.worker_threads=0,POC_FRAMES=2=$work/bin" "$@"
   }
   train --callers 60 --ops 8000 --mix put=100
   train --callers 30 --ops 10000

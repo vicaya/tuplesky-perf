@@ -1313,7 +1313,18 @@ impl<P: Persistence> Node<P> {
         // The turn ends here: a leader's proposals of it leave in one
         // frame to each follower (task-d102), published before the group
         // that makes their batches durable is lowered.
-        let mut next = self.machine_mut().cut_frames();
+        let cut = self.machine_mut().cut_frames();
+        // THROWAWAY: a frame's own row joins the turn's group.
+        let (batches, mut next) = split_batches(cut);
+        for effect in batches {
+            if let Effect::Persist(batch) = effect {
+                self.make_room(&batch, &mut next)?;
+                self.applier
+                    .store_mut()
+                    .submit(batch, TransitionKind::Protocol)
+                    .map_err(|e| DriveError::Submit(e.to_string()))?;
+            }
+        }
         self.lower_queued(&mut next)?;
         // A round releases what became durable, even with nothing more
         // to carry out.

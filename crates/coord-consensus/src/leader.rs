@@ -715,6 +715,7 @@ pub struct Leader {
     /// since the release left the machine as an effect and nothing here
     /// kept it.
     release_again: Vec<(CommandId, RetryKey, Digest32)>,
+    poc: crate::frame_poc::Leading,
 }
 
 /// This leader's adoption of its own order, published and waiting on the
@@ -808,6 +809,7 @@ impl Leader {
             frames: BTreeMap::new(),
             sent_bytes: SentBytes::default(),
             release_again: Vec::new(),
+            poc: Default::default(),
             config,
             boot: None,
             alloc: None,
@@ -979,6 +981,7 @@ impl Leader {
             frames: BTreeMap::new(),
             sent_bytes: SentBytes::default(),
             release_again: Vec::new(),
+            poc: Default::default(),
         };
         // Dependency order among the entries: a command follows every
         // dependency that is itself an entry. A cycle is an invariant
@@ -1237,7 +1240,7 @@ impl Leader {
         let Some(boot) = self.boot else {
             return Vec::new();
         };
-        if !self.is_leading() || per_voter == 0 {
+        if !self.is_leading() || per_voter == 0 || self.poc.active {
             return Vec::new();
         }
         // Nothing is lost for good to a command the list missed: the next
@@ -1534,6 +1537,9 @@ impl Leader {
     /// every peer and storage event (task-d74), where the check, which
     /// rebuilds every index, would be the whole cost of a debug build.
     fn commit_frontier(&self) -> Option<u64> {
+        if self.poc.active && crate::frame_poc::mode() == 2 {
+            return self.poc.log.committed().checked_sub(1);
+        }
         self.history.proposals.frontier(&self.table)
     }
 
@@ -1547,6 +1553,10 @@ impl Leader {
     /// task-d06), so a read waits for one of them to execute, and with
     /// none there is nothing to wait for that proves it.
     pub fn read_index(&self) -> Option<u64> {
+        if self.poc.active && crate::frame_poc::mode() == 2 {
+            let next = self.poc.log.next().0 + self.poc.open.len() as u64;
+            return self.is_leading().then_some(next);
+        }
         let next = self.history.proposals.next();
         (self.is_leading() && next > 0).then_some(next)
     }
@@ -1554,6 +1564,9 @@ impl Leader {
     /// Whether every proposal of this ballot below `index` has executed
     /// here (task-d50). A proposal no longer held executed long ago.
     pub fn executed_below(&self, index: u64) -> bool {
+        if self.poc.active && crate::frame_poc::mode() == 2 {
+            return self.poc.log.front() >= index;
+        }
         debug_assert!(self.history.proposals.indexes_agree());
         self.history.proposals.executed_below(index, &self.table)
     }
@@ -1801,6 +1814,9 @@ impl Leader {
 
     /// The next command to execute through the materializer, if any.
     pub fn next_executable(&self) -> Option<CommandId> {
+        if self.poc.active && crate::frame_poc::mode() == 2 {
+            return self.poc.log.ready(self.learner.executed_through());
+        }
         self.learner.next_executable(&self.table, |c| {
             self.history.proposals.get(c).map(|p| p.seqnum)
         })
@@ -1824,6 +1840,9 @@ impl Leader {
 
     /// The durable payload of a proposed command.
     pub fn payload(&self, command: &CommandId) -> Option<&PayloadRecordV1> {
+        if self.poc.active && crate::frame_poc::mode() == 2 {
+            return self.poc.log.payload(command);
+        }
         self.history.payloads.get(command)
     }
 
@@ -1843,6 +1862,9 @@ impl Leader {
     /// This replica's journal holds its executions through `position`
     /// (task-d90): those may now be forgotten, in their turn.
     pub fn executions_durable_through(&mut self, position: ExecutionPosition) {
+        if self.poc.active && crate::frame_poc::mode() == 2 {
+            return;
+        }
         forgetting::executions_durable_through(&mut self.table, &self.learner, position);
     }
 
@@ -1853,6 +1875,25 @@ impl Leader {
         command: CommandId,
         outcome: &AppliedOutcome,
     ) -> Result<Vec<Effect>, LearnError> {
+        if self.poc.active
+            && crate::frame_poc::mode() == 2
+            && let Some(entry) = self.poc.log.executed(&command)
+        {
+            let result = self.learner.established_in_order(
+                command,
+                self.config.identity.epoch,
+                self.config.quorum.ballot(),
+                outcome,
+            )?;
+            self.poc.bound.remove(&entry.payload.retry_key);
+            let release =
+                ReleasedResult::from_gate(result.clone(), outcome.response.clone(), false)
+                    .with_admission(entry.payload.admission_digest());
+            return Ok(alloc::vec![
+                Effect::Established(result),
+                Effect::Released(release)
+            ]);
+        }
         let result = self.learner.established(
             &mut self.table,
             command,
@@ -2162,7 +2203,7 @@ impl Leader {
 
     /// Whether proposals wait for [`Leader::cut_frames`].
     pub fn frames_queued(&self) -> bool {
-        !self.frames.is_empty()
+        !self.frames.is_empty() || !self.poc.open.is_empty()
     }
 
     /// What this leader sent of its fresh proposals and its frontier.
@@ -2177,6 +2218,9 @@ impl Leader {
     /// proposals wait on, which in a turn's group are durable together.
     /// The node calls it where its loop lowers the turn's persists.
     pub fn cut_frames(&mut self) -> Vec<Effect> {
+        if self.poc.active {
+            return self.poc_cut();
+        }
         if self.frames.is_empty() {
             return Vec::new();
         }
@@ -2654,6 +2698,20 @@ impl Leader {
             ..
         } = request;
         self.admitted = Some(command);
+        self.poc_activate();
+        if self.poc.active && crate::frame_poc::mode() == 2 {
+            let payload = PayloadRecordV1 {
+                retry_key,
+                logical: logical.into_inner(),
+                admission,
+                ack_through,
+            };
+            if self.poc.bound.insert(retry_key, command).is_none() {
+                self.entered += u64::from(submitted);
+                self.poc_open(command, payload);
+            }
+            return Vec::new();
+        }
         if self.mark_next_admitted {
             self.history.answer_on_release.insert(command);
         }
@@ -2816,6 +2874,29 @@ impl Leader {
         // proposal leaves now, and its sync runs beside this leader's
         // (task-d98); every other copy waits for the batch. The leader
         // reply below always does: it is this leader's fast vote.
+        if self.poc.active {
+            let payload = self.history.payloads[&command].clone();
+            self.poc.requires.push(barrier);
+            self.poc.waiting.push_back((seqnum, command));
+            self.poc_open(command, payload);
+            self.history.proposals.put(Proposal {
+                command,
+                barrier,
+                seqnum,
+                deps: init.deps,
+                path: init.path,
+                paths: init.paths,
+                admission: init.payload,
+                durable: false,
+                updates,
+                attempts: 1,
+                accepts,
+                executed: false,
+                published: true,
+                sent: None,
+            });
+            return alloc::vec![persist];
+        }
         let sends = self.proposal_sends(barrier);
         let early = sends.iter().any(|(_, requires)| requires.is_empty());
         let message = self.proposal_message(proposal.clone());
@@ -2921,7 +3002,139 @@ impl Leader {
         effects
     }
 
+    /// THROWAWAY: decide by frames from here on, once every earlier
+    /// proposal has executed here.
+    fn poc_activate(&mut self) {
+        if self.poc.active
+            || crate::frame_poc::mode() == 0
+            || !self.batch_frames
+            || !self.mark_next_admitted
+            || !self.frames.is_empty()
+            || !self.history.proposals.executed_below(self.history.proposals.next(), &self.table)
+        {
+            return;
+        }
+        let at = (
+            self.history.proposals.next(),
+            self.learner.executed_through().get() + 1,
+        );
+        self.poc.active = true;
+        self.poc.at = at;
+        self.poc.log = crate::frame_poc::Log::at(at.0, at.1);
+    }
+
+    fn poc_open(&mut self, command: CommandId, payload: PayloadRecordV1) {
+        self.poc.open_bytes += payload.logical.len() + 256;
+        self.poc
+            .open
+            .push(crate::frame_poc::FrameEntry { command, payload });
+    }
+
+    /// THROWAWAY: the turn's commands as one frame, encoded once.
+    fn poc_cut(&mut self) -> Vec<Effect> {
+        let Some(boot) = self.boot else {
+            return Vec::new();
+        };
+        if self.poc.open.is_empty() {
+            return Vec::new();
+        }
+        assert!(self.poc.open_bytes < MAX_PROPOSAL_FRAME_BYTES, "a frame too large");
+        self.poc.open_bytes = 0;
+        let ballot = self.config.quorum.ballot();
+        let by_range = crate::frame_poc::mode() == 2;
+        let (first, position) = if by_range {
+            self.poc.log.next()
+        } else {
+            self.poc.at
+        };
+        let message = ProtocolMessage::CommandFrame {
+            ballot,
+            first,
+            position,
+            before: self.poc.digest.0,
+            entries: core::mem::take(&mut self.poc.open),
+        };
+        let bytes = message.encode();
+        let ProtocolMessage::CommandFrame { entries, .. } = message else {
+            return Vec::new();
+        };
+        let count = entries.len() as u64;
+        self.poc.digest.0 = crate::frame_poc::chained(&self.poc.digest.0, &bytes);
+        let mut effects = Vec::new();
+        let requires = if by_range {
+            let Some(barrier) = self.alloc.as_mut().map(BarrierAllocator::allocate) else {
+                return Vec::new();
+            };
+            self.poc.log.take(entries, barrier);
+            effects.push(Effect::Persist(PersistBatch {
+                barrier,
+                base: None,
+                updates: alloc::vec![crate::frame_poc::row(position, bytes.clone())],
+            }));
+            alloc::vec![barrier]
+        } else {
+            self.poc.at = (first + count, position + count);
+            core::mem::take(&mut self.poc.requires)
+        };
+        let requires = if self.early && self.early_ready {
+            Vec::new()
+        } else {
+            requires
+        };
+        self.sent_bytes.frames += 1;
+        self.sent_bytes.framed += count;
+        let context = self.ballots.context(boot, ballot, LocalJournalSeq::ZERO);
+        let me = self.config.identity.replica;
+        if let Some(outbox) = self.outbox.as_mut() {
+            for voter in self.config.identity.voters.iter().filter(|v| **v != me) {
+                outbox.publish(PendingSend {
+                    context,
+                    requires: requires.clone(),
+                    to: PeerId {
+                        replica: *voter,
+                        incarnation: ReplicaIncarnation::ZERO,
+                    },
+                    frame: bytes.clone(),
+                });
+            }
+        }
+        effects.extend(self.release());
+        effects
+    }
+
+    /// THROWAWAY: commit what a majority with this leader holds durably.
+    fn poc_commit(&mut self) {
+        let quorum = self.poc.quorum(self.config.quorum.slow_size());
+        if crate::frame_poc::mode() == 2 {
+            let end = quorum.min(self.poc.log.durable());
+            self.poc.log.commit(end);
+            return;
+        }
+        while let Some((seqnum, command)) = self.poc.waiting.front().copied()
+            && seqnum < quorum
+            && self.history.proposals.get(&command).is_some_and(|p| p.durable)
+        {
+            assert!(self.table.commit_accepted(command), "a frame out of order");
+            if let Some(learned) = self.learned.as_mut() {
+                learned.push(command);
+            }
+            self.poc.waiting.pop_front();
+        }
+    }
+
     fn on_storage(&mut self, event: &StorageEvent) -> Vec<Effect> {
+        if self.poc.active
+            && let Some(barrier) = event.barrier()
+            && self.poc.log.waits_on(&barrier)
+        {
+            if let Some(outbox) = self.outbox.as_mut() {
+                outbox.observe(event);
+            }
+            self.early_ready = true;
+            self.poc.log.landed(&barrier);
+            self.poc_commit();
+            return self.release();
+        }
         if let Some(outbox) = self.outbox.as_mut() {
             outbox.observe(event);
         }
@@ -3048,6 +3261,9 @@ impl Leader {
             for voter in voters {
                 effects.extend(self.top_up(voter));
             }
+        }
+        if self.poc.active {
+            self.poc_commit();
         }
         self.learn();
         effects.extend(self.deliver_due_report());
@@ -3575,6 +3791,14 @@ impl Leader {
                     }
                 }
             }
+            ProtocolMessage::FrameAccept { ballot, end } => {
+                if ballot == self.config.quorum.ballot() {
+                    let held = self.poc.accepted.entry(from.replica).or_default();
+                    *held = end.max(*held);
+                    self.poc_commit();
+                }
+                Vec::new()
+            }
             ProtocolMessage::FastAck(ack) => self.collect(from.replica, Vote::Fast(ack)),
             ProtocolMessage::SlowAck(ack) => self.collect(from.replica, Vote::Slow(ack)),
             ProtocolMessage::PayloadRequest { commands } => {
@@ -3645,6 +3869,7 @@ impl Leader {
             | ProtocolMessage::Proposal(_)
             | ProtocolMessage::RelayedProposal { .. }
             | ProtocolMessage::ProposalFrame { .. }
+            | ProtocolMessage::CommandFrame { .. }
             | ProtocolMessage::LeaderReply { .. }
             | ProtocolMessage::Refused { .. }
             | ProtocolMessage::FloorReadiness { .. }
