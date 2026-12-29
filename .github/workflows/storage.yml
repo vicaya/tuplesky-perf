@@ -27,7 +27,7 @@ jobs:
     needs: build
     strategy:
       fail-fast: false
-      matrix: {arch: [x86_64, aarch64], n: [1, 2, 3, 4, 5, 6, 7, 8], exclude: [{arch: aarch64, n: 4}, {arch: aarch64, n: 5}, {arch: aarch64, n: 6}, {arch: aarch64, n: 7}, {arch: aarch64, n: 8}]}
+      matrix: {arch: [x86_64, aarch64], n: [1, 2, 3, 4, 5, 6], exclude: [{arch: aarch64, n: 4}, {arch: aarch64, n: 5}, {arch: aarch64, n: 6}]}
     runs-on: ${{ matrix.arch == 'x86_64' && 'ubuntu-24.04' || 'ubuntu-24.04-arm' }}
     timeout-minutes: 200
     steps:
@@ -48,7 +48,7 @@ jobs:
           lscpu | sed -n 's/^Model name: *//p' | tee "$RUNNER_TEMP/cpu"; lsblk -o NAME,SIZE,ROTA,MODEL,MOUNTPOINT; df -h "$RUNNER_TEMP"; b=$RUNNER_TEMP/bin; w=runtime.worker_threads=0; L=COORD_POC_LAZY_AFTER=2500,COORD_POC_LAZY
           l() { echo "journal.projection_durable_ms=$1,journal.projection_durable_commits=100000,journal.projection_durable_records=65536"; }
           lab() { name=$1; shift; rm -rf "$RUNNER_TEMP/seg"; mkdir -p "$RUNNER_TEMP/seg"; echo "== $name"; python3 scripts/bench/lab.py --out "$RUNNER_TEMP/lab/$name" --rounds 2 --server-cpus 0-2 --client-cpus 3 \
-            --keyspace 10000 --hot-keys 16 --value-bytes 256 --state "$RUNNER_TEMP/state" --side "head@$w,COORD_POC_X=1=$b/a" --side "seg@$w,COORD_POC_SEG=$RUNNER_TEMP/seg=$b/a" --side "seglz4@$w,COORD_POC_SEG=$RUNNER_TEMP/seg,COORD_POC_SEG_LZ4=1=$b/a" --side "segnoimg@$w,COORD_POC_SEG=$RUNNER_TEMP/seg,COORD_POC_SEG_LZ4=1,limits.checkpoint_after_records=1000000000=$b/a" --side "segnoredo@$w,COORD_POC_SEG=$RUNNER_TEMP/seg,COORD_POC_SEG_LZ4=1,COORD_POC_NOREDO=1=$b/a" --side "nohist@$w,COORD_POC_NOHIST=1=$b/a" --side "bound@$w,COORD_POC_SEG=$RUNNER_TEMP/seg,COORD_POC_SEG_LZ4=1,COORD_POC_NOREDO=1,limits.checkpoint_after_records=1000000000,journal.projection_durable_ms=20000,journal.projection_durable_commits=1000000,journal.projection_durable_records=100000000=$b/a" --side "etcd=$b/etcd" "$@" || true; cat "$RUNNER_TEMP/lab/$name/table.md"; }
+            --keyspace 10000 --hot-keys 16 --value-bytes 256 --state "$RUNNER_TEMP/state" --side "head@$w,COORD_POC_X=1=$b/a" --side "seglz4@$w,COORD_POC_SEG=$RUNNER_TEMP/seg,COORD_POC_SEG_LZ4=1=$b/a" --side "segnoredo@$w,COORD_POC_SEG=$RUNNER_TEMP/seg,COORD_POC_SEG_LZ4=1,COORD_POC_NOREDO=1=$b/a" --side "bound@$w,COORD_POC_SEG=$RUNNER_TEMP/seg,COORD_POC_SEG_LZ4=1,COORD_POC_NOREDO=1,limits.checkpoint_after_records=1000000000,journal.projection_durable_ms=20000,journal.projection_durable_commits=1000000,journal.projection_durable_records=100000000=$b/a" --side "etcd=$b/etcd" "$@" || true; cat "$RUNNER_TEMP/lab/$name/table.md"; }
           mkdir -p "$RUNNER_TEMP/lab"; cp "$RUNNER_TEMP/cpu" "$RUNNER_TEMP/lab/"
           lab writes-30 --callers 30 --ops 260000 --mix put=50,contended=50
           lab mixed-30 --callers 30 --ops 300000
