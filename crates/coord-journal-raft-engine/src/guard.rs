@@ -323,6 +323,10 @@ impl<F: FileSystem> FileSystem for TailGuard<F> {
         Ok(GuardedWriter {
             inner: self.inner.new_writer(handle.inner.clone())?,
             sync_each_write: rewrite.then(|| (handle.inner.clone(), self.purging.clone())),
+            step: if rewrite { 0 } else { poc_ahead() },
+            at: 0,
+            allocated: 0,
+            zeroed: 0,
         })
     }
 }
@@ -348,6 +352,40 @@ const REWRITE_SUFFIX: &str = ".rewrite";
 pub struct GuardedWriter<F: FileSystem> {
     inner: F::Writer,
     sync_each_write: Option<(Arc<F::Handle>, Arc<AtomicBool>)>,
+    step: usize,
+    at: usize,
+    allocated: usize,
+    zeroed: usize,
+}
+
+fn poc_ahead() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("COORD_POC_AHEAD")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+    })
+}
+
+impl<F: FileSystem> GuardedWriter<F> {
+    fn zero_ahead(&mut self) -> io::Result<()> {
+        use std::io::Write as _;
+        if self.step == 0 || self.at <= self.zeroed || self.at >= self.allocated {
+            return Ok(());
+        }
+        static ZEROS: [u8; 1 << 16] = [0; 1 << 16];
+        let end = ((self.at + self.step) / 4096 * 4096).min(self.allocated);
+        let mut from = self.at;
+        while from < end {
+            let n = (end - from).min(ZEROS.len());
+            self.inner.write_all(&ZEROS[..n])?;
+            from += n;
+        }
+        self.inner.seek(SeekFrom::Start(self.at as u64))?;
+        self.zeroed = end;
+        Ok(())
+    }
 }
 
 impl<F: FileSystem> io::Write for GuardedWriter<F> {
@@ -357,6 +395,10 @@ impl<F: FileSystem> io::Write for GuardedWriter<F> {
             && purging.load(Ordering::SeqCst)
         {
             handle.sync()?;
+        }
+        self.at += n;
+        if n == buf.len() {
+            self.zero_ahead()?;
         }
         Ok(n)
     }
@@ -368,17 +410,24 @@ impl<F: FileSystem> io::Write for GuardedWriter<F> {
 
 impl<F: FileSystem> Seek for GuardedWriter<F> {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-        self.inner.seek(pos)
+        let at = self.inner.seek(pos)?;
+        self.at = at as usize;
+        Ok(at)
     }
 }
 
 impl<F: FileSystem> WriteExt for GuardedWriter<F> {
     fn truncate(&mut self, offset: usize) -> io::Result<()> {
-        self.inner.truncate(offset)
+        self.inner.truncate(offset)?;
+        self.allocated = self.allocated.min(offset);
+        self.zeroed = self.zeroed.min(offset);
+        Ok(())
     }
 
     fn allocate(&mut self, offset: usize, size: usize) -> io::Result<()> {
-        self.inner.allocate(offset, size)
+        self.inner.allocate(offset, size)?;
+        self.allocated = offset + size;
+        Ok(())
     }
 }
 

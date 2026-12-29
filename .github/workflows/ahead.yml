@@ -1,0 +1,62 @@
+name: ahead-poc
+on:
+  push:
+    branches: [perf/ahead]
+permissions:
+  contents: read
+  actions: read
+env:
+  CARGO_INCREMENTAL: "0"
+  ETCD_VERSION: "3.7.5"
+jobs:
+  build:
+    strategy:
+      matrix: {arch: [x86_64, aarch64]}
+    runs-on: ${{ matrix.arch == 'x86_64' && 'ubuntu-24.04' || 'ubuntu-24.04-arm' }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+      - run: rustup show active-toolchain || rustup toolchain install
+      - run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          cargo build --locked --release -p coordd -p coord-harness -p coord-wan-bench
+          cp target/release/{coordd,coord-harness,coord-wan-bench} "$RUNNER_TEMP/bin/"; strip --strip-debug "$RUNNER_TEMP"/bin/*
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with: {name: "ahead-${{ matrix.arch }}", path: "${{ runner.temp }}/bin"}
+  measure:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix: {arch: [x86_64, aarch64], n: [1, 2, 3, 4]}
+    runs-on: ${{ matrix.arch == 'x86_64' && 'ubuntu-24.04' || 'ubuntu-24.04-arm' }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        with: {go-version-file: adapters/kine/go.mod, cache-dependency-path: adapters/kine/go.sum}
+      - run: |
+          cd "$RUNNER_TEMP"; gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "ahead-${{ matrix.arch }}" --dir bin/a; chmod +x bin/a/*
+          file=etcd-v$ETCD_VERSION-linux-${{ matrix.arch == 'x86_64' && 'amd64' || 'arm64' }}.tar.gz
+          curl -fsSLO --retry 5 "https://github.com/etcd-io/etcd/releases/download/v$ETCD_VERSION/$file"
+          mkdir bin/etcd && tar -xzf "$file" -C bin/etcd --strip-components=1
+          cd "$GITHUB_WORKSPACE/adapters/kine" && go build -o "$RUNNER_TEMP/bin/etcd/etcd-bench" ./cmd/etcd-bench
+          sudo sysctl -w net.core.rmem_max=16777216 net.core.wmem_max=16777216
+          sudo modprobe dm-delay || { sudo apt-get update -q; sudo apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)"; sudo modprobe dm-delay; }
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - run: |
+          lscpu | sed -n 's/^Model name: *//p'; b=$RUNNER_TEMP/bin; w=runtime.worker_threads=0
+          lab() { name=$1; shift; echo "== $name"; python3 scripts/bench/lab.py --out "$RUNNER_TEMP/lab/$name" --rounds 3 --server-cpus 0-2 --client-cpus 3 \
+            --side "off@$w=$b/a" --side "z128k@$w,COORD_POC_AHEAD=131072=$b/a" --side "z512k@$w,COORD_POC_AHEAD=524288=$b/a" --side "z2m@$w,COORD_POC_AHEAD=2097152=$b/a" \
+            --side "p500@$w,journal.projection_durable_ms=500=$b/a" --side "z512kp500@$w,COORD_POC_AHEAD=524288,journal.projection_durable_ms=500=$b/a" --side "etcd=$b/etcd" "$@" || true; cat "$RUNNER_TEMP/lab/$name/table.md"; }
+          mkdir -p "$RUNNER_TEMP/lab"; disk="--state $RUNNER_TEMP/state"
+          lab mixed-1-disk --callers 1 --ops 2000 --warmup 200 $disk
+          lab mixed-30-disk --callers 30 --ops 25000 $disk
+          lab writes-120-disk --callers 120 --ops 30000 --mix put=100 $disk
+          for i in 1 2 3 4 5; do scripts/bench/slow-disk.sh up "$RUNNER_TEMP/slow/$i" 5 1G; done; slow="--disks $RUNNER_TEMP/slow"
+          lab mixed-1-flush5 --callers 1 --ops 500 --warmup 50 $slow
+          lab mixed-30-flush5 --callers 30 --ops 15000 $slow
+          lab writes-120-flush5 --callers 120 --ops 30000 --mix put=100 $slow
+      - if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with: {name: "lab-${{ matrix.arch }}-${{ matrix.n }}", path: "${{ runner.temp }}/lab"}
