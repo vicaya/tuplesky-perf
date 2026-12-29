@@ -32,7 +32,7 @@ jobs:
       - run: |
           lscpu | sed -n 's/^Model name: *//p' | tee "$RUNNER_TEMP/cpu"; lsblk -o NAME,SIZE,ROTA,MODEL,MOUNTPOINT; df -h "$RUNNER_TEMP"; b=$RUNNER_TEMP/bin; w=runtime.worker_threads=0; L=COORD_POC_LAZY_AFTER=2500,COORD_POC_LAZY
           l() { echo "journal.projection_durable_ms=$1,journal.projection_durable_commits=100000,journal.projection_durable_records=65536"; }
-          sudo apt-get install -y --no-install-recommends fio >/dev/null
+          sudo apt-get update -q >/dev/null; sudo apt-get install -y --no-install-recommends fio >/dev/null
           # A disk for each voter: in memory, 1 ms a flush, 3,000 writes/s and 125 MB/s.
           echo +io | sudo tee /sys/fs/cgroup/cgroup.subtree_control; sudo mkdir -p /sys/fs/cgroup/nodes
           for i in 1 2 3 4 5; do
