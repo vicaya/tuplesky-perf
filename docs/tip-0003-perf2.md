@@ -1,6 +1,6 @@
 # TIP-0003: One Log per Domain, Decided by Frame
 
-**Status:** Draft, for the owner's review. No protocol code is written.  
+**Status:** Accepted by the owner on 2026-12-30, as [Section 9](#9-decisions-for-the-owner) recommends. The numbers of [the F3 gate](#the-f3-gate) are still open. Phase F1 is built: the rules as pure code with no caller, proved to take the steps below ([notes](tip-0003-f1-notes.md)). Phase F2 is built too: the messages and rows, which a build reads and nothing sends or writes ([notes](tip-0003-f2-notes.md)). F3 is being built: its machine runs in a simulator of its own, and nothing calls it ([notes](tip-0003-f3-notes.md)).  
 **Tracking issue:** [tuplesky/tuplesky#481](https://github.com/tuplesky/tuplesky/issues/481) (milestone 2)  
 **Builds on:** [the batching rule](design/tuplesky-batching-rule.md), Section 10 (the frame as the unit of decision, agreed 2026-11-13), and [TIP-0001](tip-0001-perf.md)  
 **Notes:** what the work finds goes in `docs/tip-0003-<phase>-notes.md`, one file a phase: [milestone 2](tip-0003-m2-notes.md), [phase F0](tip-0003-f0-notes.md)
@@ -19,7 +19,7 @@
 - the fast path stays, and costs recovery one extra clause;
 - a command is decided at one place, so the cases where a later ballot decided a command again under other dependencies cannot arise.
 
-**What is shown already.** The rules below are proved in Verus for any number of voters, ballots, commands and crashes, and checked in TLA+ over complete state graphs at three and five voters. Rules were also broken on purpose, in 25 ways, and the proof or the model catches each ([Section 5](#5-evidence)).
+**What is shown already.** The rules below are proved in Verus for any number of voters, ballots, commands and crashes, and checked in TLA+ over complete state graphs at three and five voters. Rules were also broken on purpose, in 26 ways, and the proof or the model catches each ([Section 5](#5-evidence)).
 
 **What the owner is asked** is in [Section 9](#9-decisions-for-the-owner).
 
@@ -59,7 +59,7 @@ The numbers are those the model and the proof use. Voters, ballots, the slow maj
    - **The first leader of a domain waits once.** Nobody bound its ballot (rule 9), and `coordd` starts it as the leader again when it finds its store unused. Such a start cannot tell that it sent frames before it crashed. So it sends no frame before a row of its own leadership is durable, as today (task-d98, [design 4.8](design/tuplesky-design.md#s4-8), condition 4).
 3. **A follower** at the ballot takes a frame if it starts where the follower's log ends or within it, and the two logs agree at the last position that both have. To see that, the follower chains the frame's entries from the digest at the frame's start. If they differ there, it takes nothing of the frame and acknowledges nothing.
    - **Agreeing where the frame starts is not enough.** A follower can catch up with what a later ballot decided while it still follows the old one. A late frame of the old ballot may then start where the two agree, and differ from what the follower executed.
-   - **What it writes:** one row, the frame as received. If the frame ends within the log, the log stays as it is.
+   - **What it writes:** one row, with what its log lacks of the frame: all of it as received, unless the frame starts within the log. If the frame ends within the log, the log stays as it is.
    - **What it acknowledges:** the frame's end, once that is durable. One acknowledgement covers all before it.
 4. **The tail after a frame.** If the frame agrees with the tail, the follower drops from the tail what the frame covers. The row then names the range and carries no payload again. If they disagree, the whole tail goes, and the row carries the frame's payloads and facts.
 5. **The fast path.** A follower in the fast set that gets a command from its collector first puts it at the end of its tail, unless it knows the command already: from its log, its tail, what it executed or the retry window, under any admission facts. It votes for the digest of its whole log through that command once that is durable. A command is decided fast when the leader's durable log and every other fast-set member's vote have the same digest at its position.
@@ -104,14 +104,15 @@ The numbers are those the model and the proof use. Voters, ballots, the slow maj
 - a read misses nothing decided before it came, by whoever's count, and nothing executed before it came, though every voter that did has restarted since and forgotten it (`theorem_read`);
 - the steps are possible: in one run a follower takes a frame, executes it, restarts and executes it again (`witness_steps`). Another decides a command fast, loses its leader and decides the command again at the same position (`witness_takeover`). In a third, two voters hold one command as two admissions, and neither is decided until the next leader picks one (`witness_two_admissions`).
 
-**The model** is [`spec/tla/FrameLog.tla`](../spec/tla/FrameLog.tla). A run that holds has searched every state its constants allow, with no bound on depth. It also checks what the proof does not: from any state, the reports of any majority give a selection with everything decided. So under these rules no loss of a minority blocks a domain for good. That rests on the end that Section 6 gives to task-d10's wait. Runs and times are in [its README](../spec/tla/README.md).
+**The model** is [`spec/tla/FrameLog.tla`](../spec/tla/FrameLog.tla). A run that holds has searched every state its constants allow, with no bound on depth. It also checks what the proof does not: from any state, the reports of any majority give a selection with everything decided. So under these rules no loss of a minority blocks a domain for good. That rests on the end of task-d10's wait (task-d179, Section 6). Runs and times are in [its README](../spec/tla/README.md).
 
-**Rules broken one at a time.** 20 mutants of the proof and 15 runs of the model must fail in CI, each for the rule it names. Rules 5, 6 and 9 have none of their own yet:
+**Rules broken one at a time.** 21 mutants of the proof and 15 runs of the model must fail in CI, each for the rule it names. Rules 5, 6 and 9 have none of their own yet:
 
 | Rule | Broken how | Proof | Model |
 |---|---|---|---|
 | 1 | A leader proposes a command its log has; or has under other admission facts | yes | |
 | 2 | The leader's vote leaves before its journal has the frame | yes | yes |
+| 2 | The leader's vote is for more than its journal has | yes | |
 | 2 | A domain's first leader sends a frame before a row of its own is durable, crashes and leads again | | yes |
 | 3 | A follower takes a frame that does not follow what it holds, though the two agree where the frame starts | yes | yes |
 | 4 | A tail is kept past a disagreement | yes | |
@@ -130,7 +131,9 @@ The numbers are those the model and the proof use. Voters, ballots, the slow maj
 | 12 | A confirmation from before the read | yes | |
 | 12 | A read waits for the leader's commit alone, while followers count votes themselves; or a collector does and answers ([Section 8](#8-phases)) | | yes |
 
-**What neither covers yet:** the first frame ballot ([Section 7](#7-starting-it-in-a-running-domain)), dropping the log's old part, a change of voters, results and retries (so the retry window in rule 5), and the code. The proof takes ballot 0 as a bound one, so rule 2's wait is checked by the model alone. The simulator, the crash matrix and Jepsen cover code once there is some.
+**The code** of F1 (`crates/coord-consensus/src/frames`) is proved to take the model's steps, or a digest collided. 22 mutants of it must fail in CI too, among them ones for rules 5 and 9 ([notes](tip-0003-f1-notes.md)).
+
+**What neither covers yet:** the first frame ballot ([Section 7](#7-starting-it-in-a-running-domain)), dropping the log's old part, a change of voters, results and retries (so the retry window in rule 5), and a machine that calls the code. The proof takes ballot 0 as a bound one, so rule 2's wait is checked by the model alone. The simulator, the crash matrix and Jepsen cover code once there is some.
 
 ## 6. What it replaces
 
@@ -147,7 +150,7 @@ Within frame ballots, today's recovery rules ([design 4.9](design/tuplesky-desig
 | Deciding a command as nothing when its payload is lost (task-d121) | Only what has its bytes is acknowledged, so nothing decided lacks them at a majority |
 | Path logs: setting aside, early synchronizations (task-d34, d67, d68) | Rule 4 |
 | No fast vote before the whole Sync is installed (task-d150) | Rule 10: until then a voter keeps its old label and does not vote |
-| A voter behind another that it heard of does not campaign (task-d10) | Not needed for safety. Kept as a preference, so that the voter ahead leads, but with an end: a voter waits a set time for the one ahead, then campaigns anyway. Today's wait has no end but reaching that position or a restart, so it could block a domain whose one voter ahead is lost |
+| A voter behind another that it heard of does not campaign (task-d10) | Not needed for safety. Kept as a preference, so that the voter ahead leads, with the end that task-d179 gave it: a voter held back twice with nothing executed in between campaigns the second time. Before that the wait ended only at that position or a restart, so it could block a domain whose one voter ahead was lost |
 | No early send to a follower that could count a fast quorum from it (task-d98) | Sent to every follower. A frame is not the leader's vote, and nobody counts it as one. The other half of task-d98, the first leader's wait, stays (rule 2) |
 
 **Unchanged:** command identity and admission, execution in groups, results kept for the retry window, answers on the leader's release, the relay at load, stores' identities, and stopping a voter that sees a second decision.
@@ -160,7 +163,7 @@ Within frame ballots, today's recovery rules ([design 4.9](design/tuplesky-desig
 
 **What the feature needs,** carried over from the batching rule's Section 10.7:
 - **`FrameLog` requires `BatchedRound`, which requires `AnswerOnRelease` (R8).** A frame ballot sends no per-command votes, so a collector that counts them would never answer.
-- **Every decoder is listed by role (R9),** in F2's change. Task-d99 counts voters, not frontends, so F2 says for each new kind who reads it, and activation waits for each role on that list.
+- **Every decoder is listed by role (R9),** in F2's change. Task-d99 counts voters, not frontends, so F2 says for each new kind who reads it, and activation waits for each role on that list. It is voters alone ([F2's notes](tip-0003-f2-notes.md#who-reads-what)).
 - **A build knows the feature only from the change that completes F5.** Activation is one-way, and until then a domain can neither trim nor change voters. The simulator, the tests and the measured builds turn it on by themselves.
 - **The name:** in Section 10.7 `FrameLog` was the dark step and `FrameDecision` the one that decides. Here there is one feature, and it decides.
 
@@ -208,7 +211,7 @@ Each has its own changes and notes file. No phase starts paid runs.
 |---|---|---|
 | **F0** | This document, the model and the proof | The owner accepts it |
 | **F1** | The log, the vote count and rule 8 as pure code, proved to do what the model's steps do. No caller | The proof covers each function, and its mutants fail |
-| **F2** | Journal and wire kinds, readers only: the frame row, the marker, the report, the frame request. Format version and decoders one release ahead of writers | Old and new builds read each other's stores and streams |
+| **F2** | Journal and wire kinds, readers only: the frame row, the marker, the report, the frame request. Decoders one release ahead of writers | Old and new builds read each other's stores and streams |
 | **F3** | The machine in frame ballots, behind the feature: leader, follower, takeover, catch-up, reads. The simulator starts domains at a frame ballot, and its traces are checked against the model | The simulator's rows and the crash matrix pass at three and five voters |
 | **F3 gate** | One pair of F3's build against today's branch, and milestone 2's runs beside it | [The gate below](#the-f3-gate) |
 | **F4** | The first frame ballot with its model and proof, mixed versions, and a voter that joins across it | The layout's own cases pass: with an executed start, a commit nobody executed, and an entry E that depends on a command D proposed again, the log goes on with the commit, D and E in dependency order, each once. Jepsen, LazyFS and the activation under load pass |

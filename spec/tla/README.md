@@ -10,7 +10,7 @@ to screen #312's beta candidates. The plan entry is
 | --- | --- |
 | [`Recovery.tla`](Recovery.tla) | The model: state, actions, invariants. |
 | [`MC.tla`](MC.tla) | TLC's depth bound over `Recovery`. |
-| [`FrameLog.tla`](FrameLog.tla), [`FrameLogMC.tla`](FrameLogMC.tla) | Another model: the frame log of [TIP-0003](../../docs/tip-0003-perf2.md), a design without code yet (see [The frame log](#the-frame-log-tip-0003)). |
+| [`FrameLog.tla`](FrameLog.tla), [`FrameLogMC.tla`](FrameLogMC.tla) | Another model: the frame log of [TIP-0003](../../docs/tip-0003-perf2.md), whose code nothing calls yet (see [The frame log](#the-frame-log-tip-0003)). |
 | [`Scripted.tla`](Scripted.tla) | A history given as a script of `Recovery`'s actions, each of which must be enabled where the script takes it. |
 | [`witness/`](witness) | The scripts: seeds 19/3/507 and 19/3/2564's shapes, #312's case for the candidates, review's regressions (`Regressions.tla`: a late report's release, the record case with three commands, a restart between a late report and its install, a first proposal naming two anchors), calibration's (`Calibration.tla`: task-d77's shape, seed 9/3/296's pending and held cases, seed 5/3/39's shape), and the environment's (`Storage.tla`: the early send at three and five voters, the leader's crash after the third follower's adoption, task-d98's commit hold, an execution lost ahead of its durability). |
 | [`bounds/`](bounds) | TLC configurations of the bound runs. |
@@ -344,7 +344,7 @@ which the model leaves out.
 
 ### Calibration (#383 review)
 
-[`calibration.toml`](calibration.toml) holds one entry for each of the 142
+[`calibration.toml`](calibration.toml) holds one entry for each of the 144
 seeds in protocol_sim's `seeds.json`, in its order, bound to the seed's whole
 record by a digest (`fixture`): what its failure showed, the fix, and
 whether the model has it. Every seed is replayed in Rust by
@@ -437,8 +437,8 @@ What the model does not reach is left to the Rust replay, as each entry's
   (task-d123), 5/3/822 and 14/3/11 (task-d71) each need a third command
   behind the fast candidate. Three commands past ten steps is beyond a
   local run; the Rust replay keeps them.
-- **Not represented (125).** The seed's history needs what the model
-  leaves out: payloads (44), the fast path and possible-fast rule (22, below),
+- **Not represented (127).** The seed's history needs what the model
+  leaves out: payloads (45), the fast path and possible-fast rule (22, below),
   storage durability, the fence and the journal (26: a batch that failed or
   was fenced, a staged execution batch, a promise's durability, or a row in
   flight apart from its record; `Env`'s `"storage"` keeps executions durable
@@ -447,7 +447,7 @@ What the model does not reach is left to the Rust replay, as each entry's
   read in one step, rows or a Sync in flight, a Sync row resumed after a
   restart, the frontiers and the donor's serving rule, the table's
   capacity, slow learning, the order after re-proposals, an implementation
-  counter). Among them:
+  counter, the simulator's count of a selection made again). Among them:
   - 4/3/10 (task-d34's demotion of an acceptance carried under other
     dependencies): the model installs a Sync's marker and copy in one step
     and reports a pending entry from the copy, so the acceptance is never
@@ -1056,9 +1056,10 @@ it waits for its index is not answered (`answer-deposed`).
 
 [`FrameLog.tla`](FrameLog.tla) is the protocol that
 [TIP-0003](../../docs/tip-0003-perf2.md) proposes. It shares nothing with
-`Recovery.tla`, and no code implements it yet. The same steps are proved for any
-number of voters, ballots and commands in
-[`frame_log`](../../crates/coord-consensus/src/frame_log.rs). The model is here
+`Recovery.tla`. The same steps are proved for any number of voters, ballots and
+commands in [`frame_log`](../../crates/coord-consensus/src/frame_log.rs), and
+the code in [`frames`](../../crates/coord-consensus/src/frames.rs), which
+nothing calls yet, is proved to take them. The model is here
 for what a proof does not give: a history when a rule is wrong, and that a
 domain can always go on.
 

@@ -116,6 +116,8 @@ pub enum HashDomain {
     /// Digest of a block, or of the index, of a segment of executed
     /// history (task-d117).
     HistorySegment,
+    /// Chain digest of a domain's frame log at a position (TIP-0003, rule 1).
+    FrameLog,
 }
 
 impl HashDomain {
@@ -151,6 +153,7 @@ impl HashDomain {
             HashDomain::ConfigurationCatalog => "tuplesky coord.v1 2026-09 configuration-catalog",
             HashDomain::DecidedNothing => "tuplesky coord.v1 2026-11 decided-nothing",
             HashDomain::HistorySegment => "tuplesky coord.v1 2026-12 history-segment",
+            HashDomain::FrameLog => "tuplesky coord.v1 2026-12 frame-log",
         }
     }
 

@@ -518,6 +518,14 @@ struct Knobs {
     /// and while healing it restarts every live voter [`GONE_BOOTS`]
     /// times more, as an operator's restarts would. `None`: neither.
     holders_gone: Option<bool>,
+    /// Once the faults stop, the voter that executed furthest campaigns,
+    /// the others promise it, and it is lost for good before it hears one
+    /// of them, with as many others as leave a majority (task-d179,
+    /// [`Sim::lose_the_voter_ahead`]). The voters left must lead, settle
+    /// what was admitted and commit new work, with no restart to clear
+    /// what their memory waits for. With task-d121's rule on, since what a
+    /// lost voter alone held can otherwise stop them for good.
+    lose_ahead: bool,
     /// Campaigns give up as `Behind` at once, without waiting for the
     /// reports they haven't read (before task-d120), as
     /// `PROTOCOL_SIM_NO_REPORT_WAIT` sets for every run.
@@ -583,6 +591,7 @@ impl Knobs {
         forget_rows: 0,
         forget_everywhere: false,
         holders_gone: None,
+        lose_ahead: false,
         no_report_wait: false,
         decide_nothing: None,
     };
@@ -1359,8 +1368,9 @@ struct Sim {
     /// Report pages lost while healing: (from, to, ballot number, page).
     pages_lost: BTreeSet<(u8, u8, u64, u32)>,
     /// The ballot of each node's campaign selection last counted as Sync
-    /// work: a candidate installs its own selection as a Sync.
-    selection_counted: Vec<Option<Ballot>>,
+    /// work, and the size counted: a candidate installs its own selection
+    /// as a Sync.
+    selection_counted: Vec<Option<(Ballot, u64)>>,
     /// Each node's catch-up pacer, as `coordd` keeps one (task-d08):
     /// whether the probe it makes after it starts is done, and the frontier at its last
     /// ask with the asks gone unanswered since.
@@ -1499,6 +1509,9 @@ struct Stats {
     /// Voters a heal left stopped at a record every donor withholds
     /// (`Knobs::forget_everywhere`, `Sim::stopped_at_withheld`).
     withheld_stops: u32,
+    /// Voters that promised the voter [`Knobs::lose_ahead`] lost, and had
+    /// executed less.
+    left_behind_a_lost_voter: u32,
     /// After a run with a mark healed (`Knobs::holders_gone`): the rounds
     /// a command submitted then took to commit at every voter left. The
     /// run fails if it never does.
@@ -1908,6 +1921,7 @@ impl Sim {
     fn handle(&mut self, i: u8, effects: Vec<Effect>) {
         #[cfg(debug_assertions)]
         self.check_premises(i);
+        self.count_selection(i);
         for e in effects {
             match e {
                 Effect::Persist(batch) => {
@@ -2637,6 +2651,13 @@ impl Sim {
                         ));
                     }
                 }
+                // Its budget covers the selection it won with, which may have
+                // been made, bound and won since the budgets were last
+                // checked (Astra on #487).
+                assert!(
+                    sync_entries(&decision) <= self.sync_entries[usize::from(i)],
+                    "node {i} won with a selection its budget did not count"
+                );
                 self.stats.nothing_selected += u32::try_from(fresh).unwrap_or(u32::MAX);
                 self.stats.nothing_marked +=
                     u32::try_from(fresh.saturating_sub(decision.nothing.len() as u64))
@@ -4165,6 +4186,30 @@ impl Sim {
             || payload_rows(storage).iter().any(|(c, _)| c == command)
     }
 
+    /// Count the selection that a step of node `i` leaves as a Sync it is
+    /// given. One that waits for a payload is made again when more reports
+    /// come (`Campaign::made`), and what the new one adds counts too (row
+    /// 19's seed 491). Asked at every step: the last one can be made, bound
+    /// and won before the budgets are next checked (Astra on #487).
+    fn count_selection(&mut self, i: u8) {
+        let i = usize::from(i);
+        let Some(Role::Follower(f)) = &self.nodes[i].role else {
+            return;
+        };
+        let Some(d) = f.campaign_state().and_then(|c| c.decision()) else {
+            return;
+        };
+        let size = sync_size(d);
+        let counted = self.selection_counted[i]
+            .filter(|(b, _)| *b == d.ballot)
+            .map_or(0, |(_, size)| size);
+        if size > counted {
+            self.selection_counted[i] = Some((d.ballot, size));
+            self.sync_work[i] += size - counted;
+        }
+        self.sync_entries[i] = self.sync_entries[i].max(sync_entries(d));
+    }
+
     /// Node `i` was given the Sync `d`: its table may hold that many
     /// commands past the capacity.
     fn given_sync(&mut self, i: u8, d: &SyncDecision) {
@@ -5054,16 +5099,7 @@ impl Sim {
                 // (task-d26). A candidate's own selection is installed as
                 // one. What a replica carries into a Sync it was given,
                 // the commits it holds that the Sync leaves out (task-d80),
-                // is installed with it.
-                if let Some(d) = f.campaign_state().and_then(|c| c.decision())
-                    && self.selection_counted[usize::from(i)] != Some(d.ballot)
-                {
-                    self.selection_counted[usize::from(i)] = Some(d.ballot);
-                    self.sync_work[usize::from(i)] += sync_size(d);
-                    let entries = sync_entries(d);
-                    let most = &mut self.sync_entries[usize::from(i)];
-                    *most = (*most).max(entries);
-                }
+                // is installed with it (`count_selection`).
                 let work = self.sync_work[usize::from(i)] + f.sync_carried();
                 let examinations = f.sync_examinations();
                 if examinations > 4 * work {
@@ -5249,6 +5285,9 @@ impl Sim {
             }
             self.restart(i);
         }
+        if self.knobs.lose_ahead {
+            self.lose_the_voter_ahead();
+        }
         let start = self.step + 1;
         self.heal_start = start;
         // The round each voter last executed in (`stopped_at_withheld`).
@@ -5281,7 +5320,7 @@ impl Sim {
                     .keys()
                     .filter(|c| !self.learned.contains(c) && !self.executed_anywhere.contains(c))
                     .count();
-                if self.gone_mark.is_some() {
+                if self.gone_mark.is_some() || self.knobs.lose_ahead {
                     self.probe(start + k + 1);
                 }
                 return;
@@ -5336,6 +5375,51 @@ impl Sim {
             lost.len(),
             shorts(&lost)
         ));
+    }
+
+    /// [`Knobs::lose_ahead`]: lose the voter that executed furthest, and
+    /// after it by the same order as many as leave a majority. It
+    /// campaigns first, and only its `NewLeader`s arrive.
+    fn lose_the_voter_ahead(&mut self) {
+        let mut by_executed: Vec<u8> = (0..self.n).collect();
+        by_executed.sort_by_key(|i| core::cmp::Reverse(self.nodes[usize::from(*i)].executed.len()));
+        let lost: Vec<u8> = by_executed[..usize::from(self.n - 1) / 2].to_vec();
+        let ahead = lost[0];
+        for &i in &lost[1..] {
+            self.crash(i);
+            self.destroyed.insert(i);
+        }
+        self.campaign(ahead);
+        self.complete_all();
+        for msg in core::mem::take(&mut self.net) {
+            if msg.from == ahead
+                && matches!(
+                    ProtocolMessage::decode(&msg.frame),
+                    Ok(ProtocolMessage::NewLeader { .. })
+                )
+            {
+                self.deliver_msg(msg);
+            }
+        }
+        self.complete_all();
+        let promised = self.nodes[usize::from(ahead)].promised();
+        let far = self.nodes[usize::from(ahead)].executed.len();
+        self.stats.left_behind_a_lost_voter = (0..self.n)
+            .map(|i| &self.nodes[usize::from(i)])
+            .filter(|n| n.alive() && n.promised() == promised && n.executed.len() < far)
+            .count() as u32;
+        self.crash(ahead);
+        self.destroyed.insert(ahead);
+        self.note(|| format!("lost for good: {lost:?}"));
+    }
+
+    /// Every journal completes what it was handed.
+    fn complete_all(&mut self) {
+        for i in 0..self.n {
+            while !self.nodes[usize::from(i)].journal.is_empty() {
+                self.complete(i);
+            }
+        }
     }
 
     /// Round `k` of the heal: the collector presents again what has not
@@ -6692,6 +6776,47 @@ fn the_two_campaign_stops_heal_when_another_donor_serves_the_record() {
     }
 }
 
+/// The voters left lead after the voter ahead of them all campaigned and
+/// was lost for good, with a minority ([`Knobs::lose_ahead`], task-d179).
+/// Each holds campaigns back for what the lost one alone had executed.
+/// Every other heal restarts every voter, which clears that wait, so no
+/// row found that it had no end. Without the end, 6 of this row's 24
+/// default runs never lead again: 3 at three voters and 3 at five.
+#[test]
+fn row_10_the_voters_left_lead_after_the_one_ahead_is_lost_for_good() {
+    let knobs = Knobs {
+        lose_ahead: true,
+        decide_nothing: Some(true),
+        ..Knobs::row(10)
+    };
+    let mut failures = Vec::new();
+    for n in [3u8, 5] {
+        let mut left_behind = 0;
+        for seed in 0..seeds() {
+            match run_knobs(n, knobs, seed, Some(true)) {
+                Ok(s) => {
+                    assert!(s.healed, "{n} voters, seed {seed}: {s:?}");
+                    // Every voter left, a majority.
+                    left_behind +=
+                        u32::from(s.left_behind_a_lost_voter == u32::from(n).div_ceil(2));
+                }
+                Err(e) => failures.push(e),
+            }
+        }
+        println!("{n} voters: {left_behind} runs left every voter behind the lost one");
+        assert!(
+            left_behind > 0 || !failures.is_empty(),
+            "no run at {n} voters left every voter behind the lost one"
+        );
+    }
+    assert!(
+        failures.is_empty(),
+        "{} runs failed:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
 /// Seed 5156's knobs (row 10), which the holders-gone tests share: the
 /// voters holding the command a campaign gave up on are destroyed when
 /// `destroy`, and the moment is only marked otherwise
@@ -6871,7 +6996,7 @@ fn seed_4410_decides_both_shapes_as_nothing_at_five_voters_and_the_survivors_lea
     );
     // The selection counter's positive control (Astra on #337): the
     // selection that leads decides `c175` as a re-proposal and marks the
-    // four adopted entries, five in all, which the zero of seeds 3509 and
+    // four adopted entries, five in all, which the zero of seeds 8770 and
     // 10776 is read against.
     assert_eq!(
         (gone.nothing_selected, gone.nothing_marked),
@@ -8016,15 +8141,19 @@ fn a_selection_is_superseded_only_by_a_quorum_of_durable_later_promises() {
     );
 }
 
-/// Seeds 3509 and 10776 (row 10, three voters, task-d119's targeted
+/// Seeds 8770 and 10776 (row 10, three voters, task-d119's targeted
 /// schedule, no catch-up): without the rule each gives a campaign up as
 /// `Behind` on a command no voter executed. With the rule neither gives
 /// up, and neither decides a nothing (lead on #336): where its selection
 /// would decide the command as nothing, the campaign first waits
 /// task-d120's bound for the payload's holders, and the command commits
 /// with its payload. No selection that leads decides a nothing.
+///
+/// 8770 took the place of 3509, whose campaigns run in another order since
+/// task-d179 ends the wait on a voter ahead: without the rule it no longer
+/// gives one up on such a command.
 #[test]
-fn seeds_3509_and_10776_lead_under_the_rule_where_they_gave_up_as_behind() {
+fn seeds_8770_and_10776_lead_under_the_rule_where_they_gave_up_as_behind() {
     let knobs = |rule: bool| Knobs {
         peer_ack_loss: 750_000,
         hold: 160_000,
@@ -8033,7 +8162,7 @@ fn seeds_3509_and_10776_lead_under_the_rule_where_they_gave_up_as_behind() {
         decide_nothing: Some(rule),
         ..Knobs::row(10)
     };
-    for seed in [3509, 10776] {
+    for seed in [8770, 10776] {
         let ruled = run_knobs(3, knobs(true), seed, Some(false)).unwrap();
         assert_eq!(ruled.behind, 0, "seed {seed}: {ruled:?}");
         assert!(ruled.healed, "seed {seed}: {ruled:?}");
@@ -8080,6 +8209,18 @@ fn a_selection_made_again_is_held_to_the_premises_too() {
         replaced > at_timer,
         "none was made again as a report arrived"
     );
+}
+
+/// A selection made again as the last report arrives can bind and win before
+/// the budgets are next checked: the winner's budget covers it all the same,
+/// which `Sim::convert` asserts of every win (Astra on #487).
+#[test]
+fn a_selection_that_wins_at_once_is_counted() {
+    let knobs = Knobs {
+        decide_nothing: Some(true),
+        ..row_knobs(2)
+    };
+    run_knobs(5, knobs, 56, None).unwrap();
 }
 
 /// A leader's proposal can be durable before its acceptance (task-d89): only

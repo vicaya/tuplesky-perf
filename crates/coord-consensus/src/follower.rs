@@ -292,6 +292,14 @@ pub enum FollowerRejection {
         /// The acceptance no reporter holds a payload for.
         command: CommandId,
     },
+    /// A campaign was not started: the one in progress still waits for the
+    /// payload of `command`, which this replica accepted in an older ballot
+    /// and lost, and no voter that promised has sent one that it can take
+    /// ([`Follower::cannot_back`]). The next one goes ahead.
+    Unsupplied {
+        /// The acceptance whose payload this replica lost.
+        command: CommandId,
+    },
     /// A campaign was not started: a window of pulled commands is
     /// installed and not yet executed, and its comparison with the donor
     /// is the follower's to make (task-d25). It executes first.
@@ -318,8 +326,9 @@ pub enum FollowerRejection {
         by: Ballot,
     },
     /// A campaign was requested while this replica is still behind the
-    /// position a voter refused it at: it executed through `executed`,
-    /// and does not campaign again until it reaches `needed` (task-d10).
+    /// position a voter ahead named: it executed through `executed`, and
+    /// is held back until it reaches `needed` (task-d10), or until it is
+    /// held back again with nothing executed since (task-d179).
     BehindVoters {
         /// What this replica executed through.
         executed: ExecutionPosition,
@@ -684,10 +693,19 @@ pub struct Follower {
     /// command with no payload anywhere, every voter answered (task-d79);
     /// cleared when it installs a Sync.
     unbacked: Option<CommandId>,
-    /// The highest position a voter refused this replica's campaign at
-    /// (task-d10): it does not campaign again until it has executed that
-    /// far. Not durable; a restart campaigns and is refused again.
+    /// The campaign in progress that last held the next one back
+    /// ([`Follower::cannot_back`]).
+    unsupplied: Option<Ballot>,
+    /// The highest position a voter ahead has named to this replica: one
+    /// that refused its campaign (task-d10), or a candidate it promised
+    /// (task-d33). It has that much history to fetch, and holds its
+    /// campaigns back while it fetches it ([`Self::held_behind`]). Not
+    /// durable; a restart campaigns and is refused again.
     behind_voters: Option<ExecutionPosition>,
+    /// How far this replica had executed when `behind_voters` last held a
+    /// campaign of it back (task-d179). `None` where it has held none back
+    /// since a voter ahead last refused it or was promised.
+    campaign_held_at: Option<ExecutionPosition>,
     report_due: Option<ReportDue>,
     /// The pages of the last report sent a candidate, which a lost page
     /// is answered from (task-d28).
@@ -706,6 +724,10 @@ pub struct Follower {
     /// time linear in its entries and edges rather than rescanning every
     /// pending entry each round.
     sync_waiters: Waiters,
+    /// This replica's own selection that some of them were examined under, and
+    /// may wait on: they are examined again without it. Its ballot, and which
+    /// of the campaign's it is, since one can be made again.
+    sync_held_back: Option<(Ballot, u64)>,
     /// How many times a pending Sync entry was examined for
     /// installation, ever: what installing a Sync cost (task-d26).
     sync_examined: u64,
@@ -1155,13 +1177,16 @@ impl Follower {
             nothing_decided: 0,
             nothing_kept_by_drop: 0,
             unbacked: None,
+            unsupplied: None,
             behind_voters: None,
+            campaign_held_at: None,
             report_due: None,
             served_report: None,
             served_refusal: None,
             report_cut,
             sync_pending: BTreeMap::new(),
             sync_waiters: Waiters::none(),
+            sync_held_back: None,
             sync_examined: 0,
             sync_carried: 0,
             named_facts: BTreeMap::new(),
@@ -1373,7 +1398,9 @@ impl Follower {
             nothing_decided: 0,
             nothing_kept_by_drop: 0,
             unbacked: None,
+            unsupplied: None,
             behind_voters: None,
+            campaign_held_at: None,
             // A report owed to a candidate is an obligation of the replica,
             // not of the role it held when the request arrived: dropping it
             // would stall a candidate that needs this replica's majority.
@@ -1383,6 +1410,7 @@ impl Follower {
             report_cut: state.report_cut,
             sync_pending: BTreeMap::new(),
             sync_waiters: Waiters::none(),
+            sync_held_back: None,
             sync_examined: 0,
             sync_carried: 0,
             named_facts: BTreeMap::new(),
@@ -1556,7 +1584,62 @@ impl Follower {
         if !c.end_report_wait() {
             return Vec::new();
         }
-        self.advance_campaign()
+        let mut effects = self.advance_campaign();
+        effects.extend(self.examine_waiting());
+        effects
+    }
+
+    /// Whether a campaign due now is held back while this replica fetches
+    /// what a voter ahead named (task-d10), and if so, what it executed and
+    /// what it needs.
+    ///
+    /// The wait ends once it has executed that far. It also ends when it
+    /// brings nothing (task-d179): a campaign held back twice with nothing
+    /// executed in between goes ahead the second time. The voter ahead may
+    /// be lost, and what it alone executed with it, so without that end the
+    /// voters left behind, a majority, never elected a leader. Ending it is
+    /// safe: nothing durable records the wait, so a restart ends it too. It
+    /// saves the domain campaigns that would be refused, and a refusal, or a
+    /// promise to a candidate ahead, starts it again, so a replica that a voter up still refuses costs at
+    /// most one campaign in two that are due.
+    ///
+    /// The position itself stays, since it is still history to fetch.
+    fn held_behind(&mut self) -> Option<(ExecutionPosition, ExecutionPosition)> {
+        let needed = self.behind_voters?;
+        let executed = self.executed_through();
+        if executed.get() >= needed.get() {
+            self.behind_voters = None;
+            self.campaign_held_at = None;
+            return None;
+        }
+        if self.campaign_held_at == Some(executed) {
+            return None;
+        }
+        self.campaign_held_at = Some(executed);
+        Some((executed, needed))
+    }
+
+    /// The ballot of the campaign in progress, where its selection only
+    /// proposes again a command that this replica accepted in an older ballot
+    /// and lost the payload of, and it still waits for that payload.
+    ///
+    /// It takes none under other facts than its acceptance's: written over,
+    /// its next report would give an acceptance that never was (`sought`).
+    /// The selection counts one as a supply all the same. Where no other is
+    /// left, another voter can lead and this one can't, but each campaign due
+    /// here raised the ballot, and the other waited for it anew (Astra on
+    /// #487). So the first one due while the campaign waits is held back. The
+    /// open one goes on asking the voters that promised it, and binds if the
+    /// payload comes. The next one due goes ahead, since the other voter may
+    /// be lost and one with the payload back.
+    fn cannot_back(&self) -> Option<(Ballot, CommandId)> {
+        let campaign = self.campaign.as_ref()?;
+        let command = campaign.awaited()?.iter().find(|c| {
+            self.selection_lacks(c)
+                && self.selected_admission(c).is_none()
+                && self.table.phase_of(c) == Some(Phase::Accept)
+        })?;
+        Some((campaign.ballot(), *command))
     }
 
     /// Start a campaign for `ballot` (this replica must be its leader):
@@ -1578,6 +1661,14 @@ impl Follower {
                 .push(FollowerRejection::Unbacked { command });
             return Vec::new();
         }
+        if let Some((open, command)) = self.cannot_back()
+            && self.unsupplied != Some(open)
+        {
+            self.unsupplied = Some(open);
+            self.rejections
+                .push(FollowerRejection::Unsupplied { command });
+            return Vec::new();
+        }
         if !self.catch_up.running.is_empty() {
             // A window's comparison with its donor is the follower's, and
             // the role change a won campaign is would drop it: the window
@@ -1586,14 +1677,10 @@ impl Follower {
             self.rejections.push(FollowerRejection::CatchingUp);
             return Vec::new();
         }
-        if let Some(needed) = self.behind_voters {
-            let executed = self.executed_through();
-            if executed.get() < needed.get() {
-                self.rejections
-                    .push(FollowerRejection::BehindVoters { executed, needed });
-                return Vec::new();
-            }
-            self.behind_voters = None;
+        if let Some((executed, needed)) = self.held_behind() {
+            self.rejections
+                .push(FollowerRejection::BehindVoters { executed, needed });
+            return Vec::new();
         }
         let Ok(config) = BallotConfiguration::c2_default(
             self.config.identity.epoch,
@@ -2424,6 +2511,7 @@ impl Follower {
             && self.sync_behind_promise.is_none()
             && !self.sync_reinstall
             && !self.sync_examine
+            && !self.sync_released_from_selection()
             && !self.catch_up_reinstall
             && self.unwritten.is_empty()
             && self.payload_unwritten.is_empty()
@@ -2850,7 +2938,8 @@ impl Follower {
 
     /// Drop what is left here of an undecided command that a durable Sync
     /// released (task-d24), besides what [`install::take_back`] drops, as
-    /// if this replica had never held it.
+    /// if this replica had never held it; and the proposal held of one that
+    /// a durable Sync has an entry of.
     fn note_released(&mut self, command: CommandId) {
         self.held.remove(&command);
         self.unkeep(&command);
@@ -3021,6 +3110,32 @@ impl Follower {
         self.table.watch_raises(!self.sync_pending.is_empty());
     }
 
+    /// Whether this replica's own standing selection carries `command` as
+    /// other than `entry`, which an older Sync left to be installed below
+    /// COMMIT, says.
+    ///
+    /// Such an entry isn't installed: the selection's Sync replaces it. A
+    /// nothing took the payload that the selection had been checked against,
+    /// so the leader proposed the command as nothing, or found no value to
+    /// propose. Other facts read as a second decision, and stopped the voter
+    /// (review of #487).
+    ///
+    /// One of a command decided here is examined as any: `install` reports a
+    /// second decision.
+    fn selected_otherwise(&self, command: &CommandId, entry: &SyncEntry) -> bool {
+        entry.phase < Phase::Commit
+            && self.table.phase_of(command) < Some(Phase::Commit)
+            && entry.admission.is_some()
+            && self.selection_of(command).is_some()
+            && self.selected_admission(command) != entry.admission
+    }
+
+    /// Whether entries were examined under a selection that no longer stands:
+    /// they are examined again, by `examine_waiting`.
+    fn sync_released_from_selection(&self) -> bool {
+        self.sync_held_back.is_some() && self.sync_held_back != self.standing_selection_made()
+    }
+
     /// What a pending Sync entry waits on before it can be installed, or
     /// `None` if it can be installed now ([`install::blocker`]).
     fn sync_blocker(&self, command: &CommandId, entry: &SyncEntry) -> Option<CommandId> {
@@ -3054,6 +3169,11 @@ impl Follower {
                 self.learn();
                 return effects;
             }
+            if self.sync_released_from_selection() {
+                self.sync_held_back = None;
+                self.sync_waiters.examine_all();
+            }
+            let standing = self.standing_selection_made();
             let mut ready = Vec::new();
             let raised = self.table.take_raised();
             for command in self
@@ -3065,8 +3185,14 @@ impl Follower {
                 };
                 self.sync_examined += 1;
                 match self.sync_blocker(&command, entry) {
+                    None if self.selected_otherwise(&command, entry) => {
+                        self.sync_held_back = standing;
+                        self.sync_waiters.wait(command, command);
+                    }
                     None => ready.push(command),
                     Some(blocker) => {
+                        // It can wait for what the selection names.
+                        self.sync_held_back = standing;
                         if blocker == command && self.retired_unread(&command) {
                             self.retired_wanted.insert(command);
                         }
@@ -3546,9 +3672,7 @@ impl Follower {
         // command the leader proposed out of its own scheduler has no
         // submission coming at all.
         let mut out: Vec<CommandId> = self
-            .sync_missing()
-            .chain(self.history.adopted_lacking.iter())
-            .chain(self.held_missing())
+            .followed_missing()
             .copied()
             .chain(self.campaign_missing())
             .collect();
@@ -3562,14 +3686,16 @@ impl Follower {
         );
         // No payload is asked for under a nothing (task-d121): one held as
         // nothing is asked for only as facts a selection or a held
-        // proposal names over it.
+        // proposal names over it. This replica's own selection comes
+        // before any nothing of an earlier ballot (`sought`).
         debug_assert!(
             out.iter().all(|c| {
-                !proposes_nothing(&self.held, c)
-                    && !carries_nothing(&self.sync_pending, c)
-                    && (!holds_nothing(&self.table, c)
-                        || self.awaits_selected_facts(c)
-                        || self.awaits_rebind(c))
+                self.selection_lacks(c)
+                    || !proposes_nothing(&self.held, c)
+                        && !carries_nothing(&self.sync_pending, c)
+                        && (!holds_nothing(&self.table, c)
+                            || self.awaits_selected_facts(c)
+                            || self.awaits_rebind(c))
             }),
             "a payload asked for under a nothing"
         );
@@ -3588,6 +3714,7 @@ impl Follower {
             })
             .chain(self.history.adopted_lacking.iter())
             .chain(self.held_missing())
+            .filter(|c| !self.selection_has(c))
             .copied()
             .chain(
                 self.sync_pending
@@ -3617,9 +3744,7 @@ impl Follower {
             seen.len() >= limit
         };
         if limit == 0
-            || self.sync_missing().any(&mut note)
-            || self.history.adopted_lacking.iter().any(&mut note)
-            || self.held_missing().any(&mut note)
+            || self.followed_missing().any(&mut note)
             || self.campaign_missing_iter().any(|c| note(&c))
         {
             return limit;
@@ -4814,6 +4939,19 @@ impl Follower {
         history.note_sync_all(&waiting);
     }
 
+    /// The commands whose payload is missing on a ballot's account that this
+    /// replica follows: pending a Sync's installation, adopted or held.
+    ///
+    /// Not one that its own standing selection carries and needs no payload
+    /// of: the selection comes first (`sought`), so an answer would be
+    /// dropped. Each is asked for again if the campaign is lost.
+    fn followed_missing(&self) -> impl Iterator<Item = &CommandId> {
+        self.sync_missing()
+            .chain(self.history.adopted_lacking.iter())
+            .chain(self.held_missing())
+            .filter(|c| !self.selection_has(c))
+    }
+
     /// The commands pending a Sync's installation that this replica lacks
     /// a payload for or holds under other facts than the selection names,
     /// read from the indexes `note_sync` keeps (task-d109), and from the
@@ -4833,13 +4971,10 @@ impl Follower {
                 .all(|c| self.history.sync_refacts.contains(c)),
             "a command pending installation under other facts than the Sync named was not noted"
         );
-        // A selection the campaign has not bound names facts of its own,
+        // The campaign's standing selection names facts of its own,
         // which come before the Sync's (`selected_admission`).
         let selected = self
-            .campaign
-            .as_ref()
-            .filter(|c| c.binding().is_none() && !c.is_durable())
-            .and_then(Campaign::decision)
+            .standing_selection()
             .into_iter()
             .flat_map(|d| d.entries.iter())
             .filter(|(c, e)| e.admission.is_some() && self.sync_pending.contains_key(c))
@@ -5124,6 +5259,7 @@ impl Follower {
         let through = self.leader_committed;
         let mut due: Vec<(u64, CommandId)> = self
             .held_missing()
+            .filter(|c| !self.selection_has(c))
             .filter_map(|c| self.held.get(c).map(|h| (c, h)))
             .filter(|(_, h)| {
                 through.is_some_and(|t| h.proposal.seqnum.is_some_and(|s| s <= t))
@@ -5159,15 +5295,13 @@ impl Follower {
     }
 
     /// The admission digest a selection names for `command` (task-d14):
-    /// this replica's own before it binds it, or the synchronized one.
+    /// this replica's own until its ballot is active, or the synchronized
+    /// one where its own doesn't carry the command.
     fn selected_admission(&self, command: &CommandId) -> Option<Digest32> {
-        self.campaign
-            .as_ref()
-            .filter(|c| c.binding().is_none() && !c.is_durable())
-            .and_then(Campaign::decision)
-            .and_then(|d| d.entries.get(command))
-            .and_then(|e| e.admission)
-            .or_else(|| self.named_facts.get(command).copied())
+        match self.selection_of(command) {
+            Some(d) => d.entries.get(command).and_then(|e| e.admission),
+            None => self.named_facts.get(command).copied(),
+        }
     }
 
     /// Whether this replica holds `command` below COMMIT under other facts
@@ -5188,8 +5322,8 @@ impl Follower {
 
     /// Whether this replica holds `command` below COMMIT under other facts
     /// than the last Sync it installed named (task-d14, task-d109): the
-    /// part of [`Follower::awaits_selected_facts`] a selection the
-    /// campaign has not bound does not override.
+    /// part of [`Follower::awaits_selected_facts`] a selection of the
+    /// campaign's does not override.
     fn awaits_named_facts(&self, command: &CommandId) -> bool {
         awaits_named_facts(&self.table, &self.named_facts, command)
     }
@@ -7081,7 +7215,17 @@ impl Follower {
                         // installation, and reported, as an activated
                         // Sync's are; only the ballot is not taken up
                         // (task-d30). What an older Sync left pending is
-                        // superseded by this one, as at activation.
+                        // superseded by this one, as at activation, and so
+                        // are the facts it named and the proposals held of
+                        // this one's commands from an earlier ballot: a
+                        // restart has neither. Kept, they had payloads asked
+                        // for that were then dropped (Gemini on #487).
+                        for command in decision.entries.keys() {
+                            if self.held.contains_key(command) {
+                                self.note_released(*command);
+                            }
+                        }
+                        self.named_facts = restart::named_facts(&decision);
                         self.replace_sync_pending(&decision);
                         self.rejections
                             .push(FollowerRejection::SyncSuperseded(decision.ballot));
@@ -7335,9 +7479,15 @@ impl Follower {
                         // joins a ballot late holds none of what the
                         // leader executed and retired before it joined
                         // (task-d33).
+                        //
+                        // The candidate was up to ask, so the wait on it
+                        // starts again, whatever position was waited for
+                        // before (task-d179): this can arrive ahead of its
+                        // refusal of this replica's own campaign.
                         if executed > own {
                             self.behind_voters =
                                 Some(self.behind_voters.map_or(executed, |p| p.max(executed)));
+                            self.campaign_held_at = None;
                         }
                         self.report_due = Some(ReportDue {
                             ballot,
@@ -7386,8 +7536,8 @@ impl Follower {
             // campaign (task-d10). Abandoned at once unless the selection
             // is already being bound: a promise refused is a promise the
             // campaign will not get, and a leader that far behind could
-            // not serve. It campaigns again only once it has executed as
-            // far as the refuser.
+            // not serve. It campaigns again once it has executed as far
+            // as the refuser, or gets no further ([`Self::held_behind`]).
             ProtocolMessage::CatchUpPage {
                 ballot,
                 after,
@@ -7421,6 +7571,7 @@ impl Follower {
                         }
                     });
                     self.behind_voters = Some(needed);
+                    self.campaign_held_at = None;
                     self.rejections.push(FollowerRejection::CampaignRefused {
                         by: replica,
                         executed,
@@ -7533,11 +7684,12 @@ impl Follower {
                 let mut out = self.on_payload(command, payload);
                 // Counted only as an answer to the outstanding ask, and
                 // once: see `payloads_answered`.
-                if asked
-                    && self.history.payloads.contains_key(&command)
-                    && !self.awaits_rebind(&command)
-                    && !self.awaits_selected_facts(&command)
-                {
+                let wanted = if self.selection_of(&command).is_some() {
+                    self.selection_lacks(&command)
+                } else {
+                    self.awaits_rebind(&command) || self.awaits_selected_facts(&command)
+                };
+                if asked && self.history.payloads.contains_key(&command) && !wanted {
                     self.payloads_asked.remove(&command);
                     self.payloads_answered = self.payloads_answered.saturating_add(1);
                 }
@@ -7565,7 +7717,9 @@ impl Follower {
             | ProtocolMessage::FeaturePrepare { .. }
             | ProtocolMessage::FeaturePrepared { .. }
             | ProtocolMessage::FeatureActivated { .. }
-            | ProtocolMessage::FeatureHeld { .. } => Vec::new(),
+            | ProtocolMessage::FeatureHeld { .. }
+            // Phase F3's (TIP-0003): nothing sends one yet.
+            | ProtocolMessage::FrameLog(_) => Vec::new(),
         }
     }
 
@@ -7611,14 +7765,77 @@ impl Follower {
         self.release()
     }
 
-    /// What a payload of `command` is waited for here for.
-    fn sought(&self, command: &CommandId) -> Sought {
+    /// The selection that this replica's own campaign made, until its ballot
+    /// is active here. It is of a later ballot than any Sync installed here,
+    /// and comes before what one says of a command.
+    fn standing_selection(&self) -> Option<&SyncDecision> {
+        self.campaign
+            .as_ref()
+            .filter(|c| c.ballot() != self.config.quorum.ballot())
+            .and_then(Campaign::decision)
+    }
+
+    /// Which selection stands, to tell one from the next: the campaign of a
+    /// ballot can make its selection again.
+    fn standing_selection_made(&self) -> Option<(Ballot, u64)> {
+        let decision = self.standing_selection()?;
+        let made = self.campaign.as_ref().map_or(0, Campaign::made);
+        Some((decision.ballot, made))
+    }
+
+    /// The standing selection, where it carries `command`.
+    fn selection_of(&self, command: &CommandId) -> Option<&SyncDecision> {
+        self.standing_selection()
+            .filter(|d| d.entries.contains_key(command) || d.reproposed.contains(command))
+    }
+
+    /// Whether the standing selection carries `command` and waits for its
+    /// payload ([`binding::is_lacking`]).
+    fn selection_lacks(&self, command: &CommandId) -> bool {
+        self.selection_of(command)
+            .is_some_and(|d| binding::is_lacking(&self.table, &self.history.payloads, d, command))
+    }
+
+    /// Whether the standing selection carries `command` and needs no payload
+    /// of it.
+    fn selection_has(&self, command: &CommandId) -> bool {
+        self.selection_of(command).is_some() && !self.selection_lacks(command)
+    }
+
+    /// What a payload of `command` under `facts` is waited for here for.
+    ///
+    /// The last Sync, or a proposal held in its ballot, can carry as nothing,
+    /// or under other facts, a command whose payload this replica's own
+    /// selection waits for. The selection is of a later ballot, and comes
+    /// first: dropped for the older one's sake, the payload was asked for
+    /// again at every answer, and the campaign never bound (Gemini on #487).
+    ///
+    /// Where the selection names no facts, any will do for a command with no
+    /// record here, or with one below ACCEPT whose payload was lost: the
+    /// selection found it undecided, and a voter that promised the campaign
+    /// may hold it under those alone (Astra on #487). An acceptance whose
+    /// payload was lost is not written over with facts it was not of: it
+    /// takes its own, or the last Sync's, which it waits to be rebound to.
+    fn sought(&self, command: &CommandId, facts: &Digest32) -> Sought {
         let held = self.held.get(command);
+        let selected = self.selection_lacks(command);
+        let other = self
+            .table
+            .record(command)
+            .filter(|r| selected && r.payload.is_some_and(|own| own != *facts));
+        let rebound = other.and_then(|r| {
+            if r.phase < Phase::Accept {
+                return Some(*facts);
+            }
+            let named = self.named_facts.get(command);
+            named.copied().filter(|named| !is_nothing(named))
+        });
         Sought {
-            named: self.selected_admission(command),
+            named: self.selected_admission(command).or(rebound),
             proposed: held.map(|h| h.proposal.admission),
-            as_nothing: proposes_nothing(&self.held, command)
-                || carries_nothing(&self.sync_pending, command),
+            as_nothing: !selected
+                && (proposes_nothing(&self.held, command)
+                    || carries_nothing(&self.sync_pending, command)),
             releasing: self.sync_barrier.is_some() && self.sync_released.contains(command),
             ordered: held.is_some()
                 || self.sync_pending.contains_key(command)
@@ -7653,7 +7870,7 @@ impl Follower {
             &payload.retry_key,
             command,
             &facts,
-            self.sought(&command),
+            self.sought(&command, &facts),
         ) {
             Transferred::Unwanted => return Vec::new(),
             Transferred::Rebinds => {
@@ -7752,6 +7969,15 @@ impl Follower {
     /// its batch is durable. The vote set is started again from the
     /// proposal, as it may have bound the other facts from this replica's
     /// own acknowledgement or a peer's.
+    ///
+    /// The record keeps its path, so a report before the adoption gives it as
+    /// a fast vote for the new facts, which this replica never sent. That
+    /// decides nothing wrongly: the command was not decided under the facts
+    /// replaced, and a selection must do as well by a voter whose vote was
+    /// lost, whose report is the same. Demoted, the record would no longer
+    /// say what the command follows, and a selection could decide as nothing
+    /// a command that a later fast vote of this replica's waits on (review of
+    /// #487).
     fn rebind(
         &mut self,
         command: CommandId,
@@ -7918,7 +8144,8 @@ impl DeterministicMachine for Follower {
 
 impl Follower {
     /// Look again at what waits on a command that this step brought here
-    /// (`sync_examine`): the Sync's entries, then the held proposals, until
+    /// (`sync_examine`), or held back for a selection that this step lost: the
+    /// Sync's entries, then the held proposals, until
     /// neither unblocks the other. Each turn after the first follows an
     /// installation or an adoption, so there are no more turns than those.
     /// Left to the next message, it could be left for good in a quiet
@@ -7930,6 +8157,9 @@ impl Follower {
     /// drops or replaces stays held until its next copy comes. `coordd`
     /// stops on a failed batch.
     fn examine_waiting(&mut self) -> Vec<Effect> {
+        if self.sync_released_from_selection() {
+            self.sync_examine = true;
+        }
         let mut effects = Vec::new();
         while core::mem::take(&mut self.sync_examine) {
             effects.extend(self.advance_sync());
