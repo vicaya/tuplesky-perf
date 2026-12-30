@@ -438,6 +438,7 @@ pub struct JournalRecordV1 {
     seq: LocalJournalSeq,
     predecessor: Digest32,
     body: Arc<RecordBody>,
+    stub: Option<Arc<RecordBody>>,
     digest: Digest32,
     /// The encoding's length, counted once where the record is made: at
     /// [`Self::seal`], and at [`Self::decode`] as the bytes decoded. A
@@ -679,7 +680,17 @@ impl JournalRecordV1 {
             return Err(RecordError::UnsupportedFormat { found: format });
         }
         check_body(format, &origin, seq, &predecessor, &body)?;
-        let body_bytes = encode_body(&body)?;
+        // THROWAWAY: size what journaling an execution's rows costs.
+        let stub = match &*body {
+            RecordBody::ApplicationOutcome { context, base, position, revision, result_digest, .. } => {
+                Some(Arc::new(RecordBody::ApplicationOutcome {
+                    context: *context, base: *base, position: *position, revision: *revision,
+                    result_digest: *result_digest, updates: Vec::new(),
+                }))
+            }
+            _ => None,
+        };
+        let body_bytes = encode_body(stub.as_ref().unwrap_or(&body))?;
         let digest = digest_of(format, &origin, seq, &predecessor, &body_bytes);
         let mut record = JournalRecordV1 {
             format,
@@ -687,6 +698,7 @@ impl JournalRecordV1 {
             seq,
             predecessor,
             body,
+            stub,
             digest,
             encoded_len: 0,
         };
@@ -825,7 +837,7 @@ impl JournalRecordV1 {
             origin: &self.origin,
             seq: self.seq,
             predecessor: self.predecessor,
-            body: &self.body,
+            body: self.stub.as_ref().unwrap_or(&self.body),
             digest: self.digest,
         }
     }
@@ -909,6 +921,7 @@ impl JournalRecordV1 {
             seq: wire.seq,
             predecessor: wire.predecessor,
             body: Arc::new(wire.body),
+            stub: None,
             digest: wire.digest,
             encoded_len: bytes.len(),
         };
