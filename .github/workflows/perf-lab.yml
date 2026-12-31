@@ -87,6 +87,12 @@ jobs:
           for d in base/plain base/frames head/frames; do cp head/plain/coord-wan-bench $d/; done
           chmod +x */*/coord*
           cp -r base/frames base/again
+          for part in 1 4 16; do
+            cp -r head/frames head/drop$part
+            mv head/drop$part/coordd head/drop$part/coordd.real
+            printf '#!/bin/sh\nCOORDD_DROP=%s exec %s "$@"\n' $part "$PWD/head/drop$part/coordd.real" > head/drop$part/coordd
+            chmod +x head/drop$part/coordd
+          done
       - name: Measure
         env:
           ROUNDS: ${{ inputs.rounds }}
@@ -101,9 +107,9 @@ jobs:
             name=$1; shift
             python3 scripts/bench/lab.py --out "$out/$name" --rounds "$ROUNDS" \
               --server-cpus 0-2 --client-cpus 3 --reference "base$w" \
-              --side "base$w=$bin/base/plain" --side "head$w=$bin/head/plain" \
-              --side "base-frames$w=$bin/base/frames" --side "head-frames$w=$bin/head/frames" \
-              --side "again-frames$w=$bin/base/again" "$@" \
+              --side "base$w=$bin/base/frames" --side "drop1$w=$bin/head/drop1" \
+              --side "drop4$w=$bin/head/drop4" --side "drop16$w=$bin/head/drop16" \
+              --side "again$w=$bin/base/again" "$@" \
               || { echo "$name has a round without a reading"; failed=1; }
             { echo "### $name, $model"; echo; cat "$out/$name/table.md" || true; echo; } >> "$GITHUB_STEP_SUMMARY"
           }
@@ -111,7 +117,6 @@ jobs:
           lab mixed-120 --callers 120 --ops "$OPS"
           lab writes-30 --callers 30 --ops $((OPS / 2)) --mix put=100
           lab mixed-30 --callers 30 --ops $((OPS / 2))
-          lab writes-1 --callers 1 --ops $((OPS / 20)) --warmup 200 --mix put=100
           # How memory goes with the length of the log.
           ROUNDS=2
           lab writes-120-long --callers 120 --ops $((OPS * 6)) --mix put=100

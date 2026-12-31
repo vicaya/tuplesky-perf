@@ -657,7 +657,7 @@ impl Machine {
         }
         Ok(Machine {
             written: end,
-            drop_at: domain.limits.keep_bytes.saturating_mul(2),
+            drop_at: more(domain.limits.keep_bytes),
             domain,
             voters,
             sync_end: end,
@@ -1691,7 +1691,7 @@ impl Machine {
         let keep = keep.max(1);
         let gone = self.gone();
         let most = executed.min(self.durable_end);
-        if most.saturating_sub(gone) < keep.saturating_mul(2)
+        if most.saturating_sub(gone) < more(keep)
             && self.kept_log.bytes() < self.drop_at
             || !self.in_use
             || self.staged.is_some()
@@ -1730,7 +1730,7 @@ impl Machine {
             self.room(ROW, 1);
             self.write_log_row();
         }
-        self.drop_at = keep_bytes.max(self.kept_log.bytes()).saturating_mul(2);
+        self.drop_at = more(keep_bytes.max(self.kept_log.bytes()));
         names
     }
 
@@ -2636,4 +2636,14 @@ impl Fetch {
             _ => None,
         }
     }
+}
+
+/// THROWAWAY: how much a voter lets grow before it drops, `1/COORDD_DROP` more.
+fn more(n: usize) -> usize {
+    static PART: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let part = *PART.get_or_init(|| {
+        let part = std::env::var("COORDD_DROP").ok();
+        part.and_then(|p| p.parse().ok()).unwrap_or(1)
+    });
+    n.saturating_add((n / part).max(1))
 }
