@@ -1885,6 +1885,7 @@ impl<P: Persistence> Node<P> {
             return Vec::new();
         }
         let epoch = replica.identity().epoch;
+        eprintln!("frame log: {} dropped, serves older rows", replica.machine().gone());
         let gated = self.applier.store().reader().snapshot().ok();
         let Machine::Frame(replica) = self.machine_mut() else {
             return Vec::new();
