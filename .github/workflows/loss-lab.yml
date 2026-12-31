@@ -1,0 +1,102 @@
+name: loss-lab
+on:
+  push:
+    branches: [perf/f6-loss]
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  ETCD_VERSION: "3.7.5"
+  # v0.1.0-alpha.2, by its commit: a fork has no tags.
+  BASE: ${{ inputs.base || '57c51187ddb082cf9a6c979652a7ce8a885e8ab8' }}
+  ROUNDS: ${{ inputs.rounds || '3' }}
+
+jobs:
+  measure:
+    name: ${{ matrix.limit }} (${{ matrix.arch }} ${{ matrix.shard }})
+    strategy:
+      fail-fast: false
+      # GitHub gives an x86_64 job an Intel or an AMD machine, and does not
+      # say which: several shards, each naming its own, cover both.
+      matrix:
+        arch: [x86_64]
+        limit: [network]
+        shard: [1, 2]
+    runs-on: ${{ matrix.arch == 'x86_64' && 'ubuntu-24.04' || 'ubuntu-24.04-arm' }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: adapters/kine/go.mod
+          cache-dependency-path: adapters/kine/go.sum
+      - name: Fetch the builds
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download 53046703832 --repo "$GITHUB_REPOSITORY" \
+            --pattern 'perf-lab-bin-*-${{ matrix.arch }}' --dir "$RUNNER_TEMP/bin"
+      - name: Fetch etcd and build its client
+        run: |
+          cd "$RUNNER_TEMP/bin"
+          for side in base head head-pgo; do mv perf-lab-bin-$side-${{ matrix.arch }} $side; done
+          chmod +x */coord*
+          release=https://github.com/etcd-io/etcd/releases/download/v$ETCD_VERSION
+          file=etcd-v$ETCD_VERSION-linux-${{ matrix.arch == 'x86_64' && 'amd64' || 'arm64' }}.tar.gz
+          curl -fsSLO --retry 5 "$release/$file"
+          curl -fsSL --retry 5 "$release/SHA256SUMS" | grep " $file\$" | sha256sum --check
+          mkdir etcd && tar -xzf "$file" -C etcd --strip-components=1
+          cd "$GITHUB_WORKSPACE/adapters/kine" && go build -o "$RUNNER_TEMP/bin/etcd/etcd-bench" ./cmd/etcd-bench
+      - name: The runner
+        run: |
+          model=$(lscpu | sed -n 's/^Model name: *//p' | head -n 1)
+          echo "MODEL=$model" >> "$GITHUB_ENV"
+          lscpu | head -n 30
+          cat /sys/kernel/mm/transparent_hugepage/enabled
+          sudo sysctl -w net.core.rmem_max=16777216 net.core.wmem_max=16777216
+          if [ ${{ matrix.limit }} != cpu ]; then
+            sudo modprobe sch_netem && sudo modprobe dm-delay || {
+              sudo apt-get update -q
+              sudo apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)"
+              sudo modprobe sch_netem && sudo modprobe dm-delay
+            }
+          fi
+          python3 scripts/ci/disk_probe.py "$RUNNER_TEMP" || true
+      - name: Measure
+        run: |
+          bin=$RUNNER_TEMP/bin
+          mkdir -p "$bin/ackd1" && cp "$bin"/head-pgo/* "$bin/ackd1/" && mv "$bin/ackd1/coordd" "$bin/ackd1/coordd.real"
+          printf '#!/bin/sh\nCOORDD_ACK_FREQUENCY=8,1000 exec "%s" "$@"\n' "$bin/ackd1/coordd.real" > "$bin/ackd1/coordd"
+          chmod +x "$bin/ackd1/coordd"
+          p="$bin/head-pgo"; w=runtime.worker_threads=0
+          lab() { # NAME, then lab.py's arguments
+            name=$1; shift
+            python3 scripts/bench/lab.py --out "$RUNNER_TEMP/lab/$name" --rounds 3 \
+              --server-cpus 0-2 --client-cpus 3 \
+              --side "alpha2=$bin/base" --side "pgo@$w=$p" \
+              --side "ack0@$w,COORDD_ACK_FREQUENCY=0=$p" --side "ackd1@$w=$bin/ackd1" \
+              --side "bbr@$w,COORDD_CONGESTION=bbr=$p" --side "ack0bbr@$w,COORDD_ACK_FREQUENCY=0,COORDD_CONGESTION=bbr=$p" \
+              --side "etcd=$bin/etcd" "$@" || failed=1
+            { echo "### ${{ matrix.limit }}: $name — $MODEL"; echo; cat "$RUNNER_TEMP/lab/$name/table.md" || true; echo; } \
+              | tee -a "$RUNNER_TEMP/lab/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          }
+          failed=0
+          mkdir -p "$RUNNER_TEMP/lab"
+          lab mixed-120-rtt40-loss --callers 120 --ops 15000 --rtt-ms 40 --loss 0.1%
+          lab mixed-120-rtt40 --callers 120 --ops 15000 --rtt-ms 40
+          lab mixed-120 --callers 120 --ops 40000
+          cat "$RUNNER_TEMP/lab/summary.md"
+          exit $failed
+      - name: Keep the readings and the servers' logs
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: perf-lab-${{ matrix.limit }}-${{ matrix.arch }}-${{ matrix.shard }}
+          path: ${{ runner.temp }}/lab
+          if-no-files-found: warn
