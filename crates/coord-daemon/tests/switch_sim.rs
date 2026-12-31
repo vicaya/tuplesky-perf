@@ -8,10 +8,11 @@
 //! all read a frame ballot's messages, and turns the feature on at a later one.
 //!
 //! What is checked, in every run: voters execute one order; a command has one position
-//! and one result, wherever it was released; what the votes by command decide is
-//! executed after what it depends on, and before any later command on its key; no voter
-//! stops; and once the faults stop, every command is answered, every voter executes
-//! everything, and they are all by frame if all have the feature on.
+//! and one result, wherever it was released; what the votes by command decide,
+//! counted as they become durable, is executed with the value that they chose, after what
+//! it depends on, and before any command that came later; no voter stops; and once the
+//! faults stop, every command is answered, every voter executes everything, and they are
+//! all by frame if all have the feature on.
 //!
 //! `SWITCH_SIM_ONE=ROW,VOTERS,SEED` runs one, and says what happens in it with
 //! `SWITCH_SIM_LOG=1`. `SWITCH_SIM_SEEDS=N` sets how many seeds a row runs.
@@ -32,7 +33,7 @@ use coord_consensus::{
     AppliedOutcome, BallotConfiguration, CatchUpEntry, CommandRecord, ConfigurationIdentity,
     FastAck, Follower, FollowerConfig, FollowerRejection, FrameStep, Leader, LeaderConfig, Learned,
     LearningMode, PayloadRecordV1, Phase, ProtocolMessage, ReplicaRole, SelectionRules, SlowAck,
-    SubmissionRefusal, SyncDecision, Vote, VoteSet,
+    SubmissionRefusal, SyncDecision, Vote, VoteSet, is_nothing,
 };
 use coord_core::capability::{AdmissionReceipt, AttestedAdmission, VerifierToken};
 use coord_core::effect::{BarrierId, BootId, Effect, PeerId, StoreUpdate};
@@ -397,7 +398,7 @@ impl Voter {
 }
 
 enum Work {
-    /// A batch, and the votes that it makes durable if a leader wrote it.
+    /// A batch, and the votes by command that it makes durable.
     Batch(BarrierId, Vec<StoreUpdate>, Vec<Vote>),
     /// The voter's state after so many commands.
     Execution(usize),
@@ -455,6 +456,8 @@ struct Offer {
 /// What the votes by command decided.
 struct Decided {
     deps: Vec<CommandId>,
+    /// Whether the value that they chose is nothing.
+    nothing: bool,
     /// How many commands had come once all that it waits for was decided too.
     before: Option<usize>,
 }
@@ -493,6 +496,10 @@ struct Stats {
     holder_crashes: usize,
     /// Presentations of what was executed before the log, answered again.
     released_again: usize,
+    /// Decisions by a follower's vote that landed as it crashed, and batches with votes
+    /// that didn't.
+    decided_unheard: usize,
+    votes_lost: usize,
 }
 
 struct Sim {
@@ -826,7 +833,11 @@ impl Sim {
             return;
         }
         let deps = proposal.deps.clone();
+        let nothing = is_nothing(&set.admission().expect("its votes have one"));
         if let Some(known) = self.decided.get(&command) {
+            if known.nothing != nothing {
+                self.fail(&format!("{command:?} is decided with two values"));
+            }
             let set = |deps: &[CommandId]| deps.iter().copied().collect::<BTreeSet<_>>();
             if set(&known.deps) != set(&deps) {
                 self.fail(&format!("{command:?} is decided after two sets"));
@@ -840,8 +851,31 @@ impl Sim {
                 voter_of(ballot.leader)
             )
         });
-        self.decided.insert(command, Decided { deps, before: None });
+        let decided = Decided {
+            deps,
+            nothing,
+            before: None,
+        };
+        self.decided.insert(command, decided);
+        let executed = self.order.iter().find(|(c, _)| *c == command).copied();
+        self.check_value(command, executed.map(|(_, nothing)| nothing));
         self.close_decided();
+    }
+
+    /// What the votes chose is what is executed, and what the client hears.
+    fn check_value(&self, command: CommandId, executed: Option<bool>) {
+        let Some(decided) = self.decided.get(&command) else {
+            return;
+        };
+        if executed.is_some_and(|nothing| nothing != decided.nothing) {
+            self.fail(&format!(
+                "{command:?} was decided as nothing {}, and executed as the other",
+                decided.nothing
+            ));
+        }
+        if !decided.nothing && self.refused.contains(&command) {
+            self.fail(&format!("{command:?} was decided, and refused as nothing"));
+        }
     }
 
     /// A decision holds against later commands once all that it waits for is decided or
@@ -903,12 +937,12 @@ impl Sim {
             if !decided.deps.iter().all(after) {
                 self.fail(&format!("{command:?} is before what it was decided after"));
             }
-            let key = key_of(self.offers[command].sequence);
+            // Commands on all keys conflict here, so what came later is after it. An
+            // answer needs no check of its own: the order only grows, and a result is
+            // released once its command is in it.
             for (earlier, _) in &self.order[..*place] {
-                let offer = &self.offers[earlier];
-                if decided.before.is_some_and(|before| offer.came >= before)
-                    && key_of(offer.sequence) == key
-                {
+                let came = self.offers[earlier].came;
+                if decided.before.is_some_and(|before| came >= before) {
                     self.fail(&format!("{command:?} was decided before {earlier:?} came"));
                 }
             }
@@ -1031,8 +1065,16 @@ impl Sim {
             return;
         }
         let some = self.rng.below(self.nodes[v].queue.len() + 1);
+        let follows = matches!(self.up(v), Some(Voter::Follower(_)));
+        let before = self.decided.len();
         for _ in 0..some {
             self.write(v);
+        }
+        if follows {
+            // Nobody hears of these votes from the voter that crashes.
+            self.stats.decided_unheard += self.decided.len() - before;
+            let lost = |work: &&Work| matches!(work, Work::Batch(_, _, votes) if !votes.is_empty());
+            self.stats.votes_lost += self.nodes[v].queue.iter().filter(lost).count();
         }
         self.stop(v);
     }
@@ -1118,6 +1160,7 @@ impl Sim {
                 Effect::Persist(batch) => {
                     let votes = match self.up(v) {
                         Some(Voter::Leader(l)) => votes_in(l.quorum().ballot(), &batch.updates),
+                        Some(Voter::Follower(f)) => follower_votes(v, f, &batch.updates),
                         _ => Vec::new(),
                     };
                     let work = Work::Batch(batch.barrier, batch.updates, votes);
@@ -1139,6 +1182,7 @@ impl Sim {
                     } = message
                     {
                         self.refused.insert(command);
+                        self.check_value(command, None);
                         self.release(command);
                     }
                 }
@@ -1223,11 +1267,11 @@ impl Sim {
         let Some(Voter::Frame(replica)) = self.nodes[v].voter.take() else {
             unreachable!("it was one above");
         };
-        if follower.take_place(replica).is_err() {
+        let Ok(mut effects) = follower.take_place(replica) else {
             self.fail(&format!("voter {v} can't take its own place"));
-        }
+        };
         self.stats.parked += 1;
-        let effects = follower.hear(from, &sync);
+        effects.extend(follower.hear(from, &sync));
         self.nodes[v].voter = Some(Voter::Follower(Box::new(follower)));
         self.note(|| format!("{v} leaves its log: {}", self.what(v)));
         self.carry(v, effects);
@@ -1522,6 +1566,7 @@ impl Sim {
                     let carried = by_frame && self.decided.contains_key(&command);
                     self.stats.carried += usize::from(carried);
                     self.order.push((command, nothing));
+                    self.check_value(command, Some(nothing));
                     self.close_decided();
                 }
             }
@@ -2063,6 +2108,45 @@ fn votes_in(ballot: Ballot, updates: &[StoreUpdate]) -> Vec<Vote> {
     votes
 }
 
+/// The votes that a follower's batch makes durable. They count from there: its
+/// acknowledgement leaves later, or never if it crashes.
+fn follower_votes(v: usize, follower: &Follower, updates: &[StoreUpdate]) -> Vec<Vote> {
+    let ballot = follower.quorum().ballot();
+    let promise = promise_key(epoch());
+    // One that promised a newer ballot votes no more, and a Sync's rows are no votes.
+    if follower.promising() != ballot || updates.iter().any(|u| u.key == promise) {
+        return Vec::new();
+    }
+    let vote = |update: &StoreUpdate| {
+        let of = update.collection == Collection::ProtocolV1.id() && update.key.len() == 41;
+        let row = update.value.as_ref();
+        let row = row.filter(|_| of && update.key[8] == DEPENDENCY_TAG)?;
+        let record = decode_dependency(row).unwrap();
+        let (replica, command) = (r(v), Sim::command_in(&update.key));
+        let admission = record.payload?;
+        match record.phase {
+            Phase::PreAccept => Some(Vote::Fast(FastAck {
+                replica,
+                ballot,
+                command,
+                deps: record.deps,
+                paths: record.paths,
+                path: record.path,
+                admission,
+                seqnum: None,
+            })),
+            Phase::Accept => Some(Vote::Slow(SlowAck {
+                replica,
+                ballot,
+                command,
+                admission,
+            })),
+            _ => None,
+        }
+    };
+    updates.iter().filter_map(vote).collect()
+}
+
 fn seeds() -> u64 {
     std::env::var("SWITCH_SIM_SEEDS").map_or(40, |n| n.parse().unwrap())
 }
@@ -2082,7 +2166,7 @@ fn row(row: u8, fired: impl Fn(&Stats) -> Vec<usize>) {
              follow {} install, {} over {} dropped, {} crashes after one; {} alone, {} parked, \
              {} crashed, {} to command {} to frame, {} behind the store, {} left rows; {} once \
              more, {} by command after a frame, {} carried, {} nothing {} by frame \
-             after {} holders crashed, {} again",
+             after {} holders crashed, {} again; {} decided unheard, {} votes lost",
             sum(&|s| s.executed),
             sum(&|s| s.crashes),
             sum(&|s| s.campaigns),
@@ -2106,6 +2190,8 @@ fn row(row: u8, fired: impl Fn(&Stats) -> Vec<usize>) {
             sum(&|s| s.nothing_by_frame),
             sum(&|s| s.holder_crashes),
             sum(&|s| s.released_again),
+            sum(&|s| s.decided_unheard),
+            sum(&|s| s.votes_lost),
         );
         for at in 0..fired(&Stats::default()).len() {
             let times: usize = runs.iter().map(|s| fired(s)[at]).sum();
@@ -2138,7 +2224,14 @@ fn row_4_crashes_on_the_way_out_of_a_log() {
 
 #[test]
 fn row_5_one_voter_leads_by_frame() {
-    row(5, |s| vec![s.command_after_frame, s.parked_to_command]);
+    row(5, |s| {
+        vec![
+            s.command_after_frame,
+            s.parked_to_command,
+            s.decided_unheard,
+            s.votes_lost,
+        ]
+    });
 }
 
 #[test]

@@ -127,12 +127,20 @@ reports say and one for leading by frame. Nothing sets them yet.
 - **It executes first and selects after.** Catch-up commits what it pulls before it
   executes it, and a selection made in between would not name those commits. The layout
   refuses such a state (`Waiting`), so the order is not left to luck.
-- **A voter in a frame ballot counts as one that reports nothing,** at its label, and what
-  it executed is pulled. That holds only where the selection counts the report of a newer
-  per-command ballot. If its label is the newest, the candidate goes by its log.
+- **A voter in a frame ballot reports what is in its log as only taken in,** at its label,
+  and what it executed is pulled. That holds only where the selection counts the report of
+  a newer per-command ballot. If its label is the newest, the candidate goes by its log.
+- **Its log may have the only payload.** The first version counted it as a voter that
+  reports nothing. But a vote rests on a payload, and the step into a frame ballot moves
+  the voter's payloads into its log. If the voter with the other copy is lost, no report
+  showed the payload, and today's rule then decides the command as nothing (task-d121),
+  though it was decided. `switch_sim` found it (row 4, seed 336), once it compared each
+  decision's value and not only its place. So the candidate asks for the report's pages,
+  which the voter makes from its log, and for the payloads. The switch's TLA+ model can't
+  show it, since it has no payloads that can be lost.
 - **The labels it heard are not the labels it counts.** A voter's position can come without
   its pages, or its report can be set aside. The first version took that voter's newer label
-  for its answer, then selected without it. The frame voter's empty report was the newest
+  for its answer, then selected without it. The frame voter's report was the newest
   that was left, and what a majority had accepted before was lost. So the source of the
   selection is checked. If it is a frame ballot, the candidate goes by its log, and leaves
   out the voters with newer labels.
@@ -236,6 +244,13 @@ a Sync, so that voter would have been out of its domain for good.
   equality, and that voter never came back.
 - **The log row goes last.** A restart finds the other rows by it, and its label shows that
   they are of a ballot that the voter left.
+- **What the log has becomes rows of the voter's own first.** The step into the frame ballot
+  moved its payloads into the log, and the log goes. A command there may have been decided
+  before that step, by votes that rest on this voter's copy. The first version let the log
+  go with it. The next selection found the command and no payload, and decided it as
+  nothing. (`switch_sim`, row 7, seed 840, found it.) So the follower that takes the voter's
+  place records each command that isn't executed as one that comes after a higher promise:
+  with its payload and without a vote. These batches go before the new label's.
 - **The old log stays until the new label is durable.** The label moves in memory while its
   batch is on its way. The first version let the log go then. If that batch definitely
   failed, the voter went back to the frame ballot's label with nothing to report for it.
@@ -264,6 +279,12 @@ feature on later. A restart reads its rows with the daemon's own code.
   from a frame voter's empty report ([The candidate](#the-candidate)). A review found the
   last one first. The rows had to be made for it: Syncs that reach one voter, reports in
   part, and much that is decided and that nobody executed.
+- **It found two more once it compared values.** The first version held each decided command
+  to its place and not to its value, which a review noticed. Then a command decided with
+  its payload was executed as nothing, once in some thousand runs: a frame voter's log had
+  the last copy, and the candidate didn't see it ([The candidate](#the-candidate)) or the
+  voter had let the log go ([The way back](#the-way-back)). It also counts a follower's vote
+  from the rows that land, since a vote that no message carried can be read by a candidate.
 - **A decision isn't an answer yet.** The simulator first held each decided command before
   every command that came later. One that waits for an undecided command can still come after
   a later one. It holds from when all that it waits for is decided too.
@@ -281,31 +302,34 @@ each voter turns frame ballots on that many seconds after its own start. A resta
 counts again, so with kills the voters turn it on at quite different times.
 
 - **LazyFS:** the kill test of task-j05 with the switch after 10 s and 16 rounds, under both
-  profiles. Every answered put (1,073 and 834) was read back at every quorum.
+  profiles. Every answered put (1,090 and 866) was read back at every quorum.
 - **Jepsen,** 300 s at 20 operations a second, valid in every run. What each voter logs shows
   that all of them went over while the domain served:
 
-| Code | Workload | Voters | On after | Faults | CPU | ok | fail | info |
-|---|---|---|---|---|---|---|---|---|
-| after | append | 5 | 60 s | kill, pause, partition | EPYC 9V74 | 2,258 | 218 | 1 |
-| after | wr | 5 | 30 s | kill, pause, partition | EPYC 7763 | 3,014 | 200 | 0 |
-| after | register | 3 | 30 s | kill, pause, partition | Xeon 6975P-C | 1,005 | 507 | 10 |
-| after | append | 5 | 60 s | packets, three regions | EPYC 9V74 | 3,032 | 2,206 | 0 |
-| before | append | 5 | 60 s | kill, pause, partition | EPYC 9V74 | 2,990 | 213 | 0 |
-| before | register | 5 | 60 s | kill, pause, partition | EPYC 7763 | 1,479 | 722 | 22 |
-| before | append | 3 | 20 s | kill, pause, partition | Xeon 6975P-C | 1,647 | 141 | 0 |
-| before | append | 5 | 60 s | packets, three regions | EPYC 9V74 | 3,452 | 2,462 | 0 |
-| before | wr | 5 | 45 s | kill, pause, partition | Xeon 6975P-C | 3,619 | 183 | 1 |
-| before | append | 5 | 30 s | kill, pause, partition | EPYC 9V45 | 2,868 | 197 | 2 |
-| before | register | 3 | 30 s | kill, pause, partition | Xeon 6975P-C | 1,799 | 752 | 13 |
-| before | append | 3 | 75 s | kill, pause, partition | Xeon 6975P-C | 2,098 | 140 | 0 |
+| Workload | Voters | On after | Faults | CPU | ok | fail | info |
+|---|---|---|---|---|---|---|---|
+| append | 5 | 60 s | kill, pause, partition | Xeon 6973P-C | 2,024 | 213 | 0 |
+| wr | 5 | 30 s | kill, pause, partition | EPYC 9V74 | 2,852 | 237 | 1 |
+| register | 3 | 30 s | kill, pause, partition | EPYC 9V45 | 1,682 | 684 | 19 |
+| append | 5 | 60 s | packets, three regions | Xeon 6975P-C | 3,093 | 2,260 | 0 |
 
-  "Before" and "after" are the review's five fixes to going over and to the way back. An
-  operation that failed did not happen. Under kills most of those of `append` and `wr` are
-  clients that got no connection. With `register` and over the regions they are compares
+  An operation that failed did not happen. Under kills most of those of `append` and `wr`
+  are clients that got no connection. With `register` and over the regions they are compares
   that didn't match, and today's protocol over the regions has as many (3,658 ok, 2,573
-  fail).
+  fail). Twelve runs before these, on the code as it was before the reviews of #509 and
+  between them, were valid too, with every voter gone over.
 
+- **`coordd`'s own tests** in the measured build, with the switch after 5 s: two of 88 fail.
+  - One waits for a voter to lead ballot 1, a number that the switch has used by then.
+  - One, in one of four runs, has a restored voter beside two that were `init`ed by mistake.
+    The two can't execute to where its log starts, and elect one of themselves. Today's
+    protocol lets them once the restored voter is gone. Restores are F5's
+    ([#512](https://github.com/tuplesky/tuplesky/issues/512)).
+
+  Without `COORDD_FRAMES_AFTER` a new domain is by frame from its start in that build, and
+  five fail. Three look for what only a ballot by command does. Two have restored voters,
+  which begin by command, beside one that begins by frame, and no domain that is activated
+  has both.
 - **What none of them reached:** the way back to a ballot by command. No voter was alone in a
   frame ballot that the others then passed over. The simulator and the daemon's tests have it.
 - **The runs are from the fork,** whose Jepsen workflow builds the measured `coordd`. That

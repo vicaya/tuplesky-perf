@@ -1214,8 +1214,8 @@ pub struct Node<P: Persistence> {
     unordered_since: std::collections::BTreeMap<CommandId, std::time::Instant>,
 }
 
-/// The leader of a Sync, and the store that it counted for itself.
-fn own_store(
+/// The leader of a Sync of either kind, and the store that it counted for itself.
+pub(crate) fn own_store(
     sync: &coord_consensus::ProtocolMessage,
 ) -> Option<(
     coord_types::ids::ReplicaId,
@@ -1486,19 +1486,19 @@ impl<P: Persistence> Node<P> {
         let Some(Machine::Frame(replica)) = self.machine.take() else {
             unreachable!("checked above");
         };
-        match follower.take_place(replica) {
-            Ok(()) => self.machine = Some(Machine::Follower(Box::new(follower))),
+        let mut effects = match follower.take_place(replica) {
+            Ok(effects) => effects,
             Err(replica) => {
                 self.machine = Some(Machine::Frame(replica));
                 return Ok(None);
             }
-        }
+        };
+        self.machine = Some(Machine::Follower(Box::new(follower)));
         self.machine_mut().observe_learning();
         self.machine_mut().track_execution_durability();
-        let effects = match self.machine_mut() {
-            Machine::Follower(follower) => follower.hear(from, &sync),
-            _ => Vec::new(),
-        };
+        if let Machine::Follower(follower) = self.machine_mut() {
+            effects.extend(follower.hear(from, &sync));
+        }
         self.carry_out(effects, at).map(Some)
     }
 

@@ -779,29 +779,15 @@ impl<P: Persistence> Voter<P> {
                     crate::peer_store::Named::Candidate,
                 ))
             }
-            Some(coord_consensus::ProtocolMessage::Sync(decision)) => {
-                decision.counted.get(&decision.ballot.leader).map(|own| {
-                    (
-                        decision.ballot.leader,
-                        own.incarnation,
-                        own.store,
-                        crate::peer_store::Named::SyncLeader,
-                    )
-                })
-            }
-            Some(coord_consensus::ProtocolMessage::FrameLog(FrameMessage::Sync {
-                ballot,
-                counted,
-                ..
-            })) => counted.get(&ballot.leader).map(|own| {
+            Some(sync) => crate::node::own_store(sync).map(|(leader, own)| {
                 (
-                    ballot.leader,
+                    leader,
                     own.incarnation,
                     own.store,
                     crate::peer_store::Named::SyncLeader,
                 )
             }),
-            _ => None,
+            None => None,
         };
         if let Some((leader, incarnation, store, named)) = leader_store
             && self
@@ -945,7 +931,14 @@ impl<P: Persistence> Voter<P> {
         message: Option<coord_consensus::ProtocolMessage>,
     ) -> Result<Outbound, DriveError> {
         let before = self.ballot;
-        if let Some(coord_consensus::ProtocolMessage::NewLeader { ballot, .. }) = &message
+        // A frame ballot's Sync is its candidate's question too, for a voter that didn't
+        // hear that one: the promise has to go under the new ballot as well.
+        if let Some(
+            coord_consensus::ProtocolMessage::NewLeader { ballot, .. }
+            | coord_consensus::ProtocolMessage::FrameLog(
+                coord_consensus::frames::wire::FrameMessage::Sync { ballot, .. },
+            ),
+        ) = &message
             && higher(ballot, &self.ballot)
         {
             self.set_ballot(*ballot);
