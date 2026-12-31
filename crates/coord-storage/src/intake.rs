@@ -80,7 +80,7 @@ use std::ops::Bound;
 
 use coord_consensus::digest::DigestMap;
 use coord_consensus::frames::rows::{
-    LOG_TAG, LogRowV1, decode_log, entries_key, executed_rows, is_entries, log_key,
+    LogRowV1, decode_log, entries_key, executed_rows, is_entries, log_epoch, log_key,
 };
 use coord_consensus::rows::{DEPENDENCY_TAG, PROPOSAL_TAG, decode_dependency};
 use coord_core::effect::{CollectionId, StoreUpdate};
@@ -451,19 +451,6 @@ impl IntakeIndex {
     /// row keyed by command, which is what the format before this one
     /// wrote.
     pub fn build<V: OrderedRead>(view: &V, stamp: u64) -> Result<Self, EngineError> {
-        Self::build_through(view, stamp, None)
-    }
-
-    /// [`IntakeIndex::build`], with the executed part holding only the
-    /// executed rows at or below `executed_through`: the index at a local
-    /// image's stamp, built over a projection that may be ahead of it
-    /// (task-d117, step 2). Executed rows are only ever added above the
-    /// frontier, so those are the rows the projection held at the image.
-    pub fn build_through<V: OrderedRead>(
-        view: &V,
-        stamp: u64,
-        executed_through: Option<ExecutionPosition>,
-    ) -> Result<Self, EngineError> {
         let recorded = view.get(Collection::MetaV1.id(), meta_fields::FORMAT_VERSION)?;
         if let Some(recorded) = &recorded
             && recorded.as_slice() != format_version_bytes()
@@ -473,8 +460,8 @@ impl IntakeIndex {
                 format!(
                     "store format {} is not this build's ({}): a store of another layout \
                      is not converted (task-d113 keyed the dependency rows by intake order; \
-                     task-d105 writes no history rows; task-d117 keeps the protocol rows in \
-                     memory)",
+                     task-d105 writes no history rows; task-d117 keeps the protocol rows and \
+                     executed history out of it)",
                     describe(recorded),
                     STORE_FORMAT_VERSION
                 ),
@@ -524,9 +511,6 @@ impl IntakeIndex {
         })?;
         scan_all(view, Collection::ExecutionV1, |key, value| {
             let position = position_of(key)?;
-            if executed_through.is_some_and(|through| position > through) {
-                return Ok(());
-            }
             let record = decode_execution(value)?;
             index
                 .executed
@@ -692,7 +676,7 @@ fn scan_all<V: OrderedRead>(
 }
 
 fn is_log_key(key: &[u8]) -> bool {
-    key.len() == 9 && key[8] == LOG_TAG
+    log_epoch(key).is_some()
 }
 
 /// The frame log's log row, if this is one.
