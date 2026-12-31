@@ -184,22 +184,19 @@ impl Follower {
     /// promise row, so it is for this ballot or for none: after a newer promise in the
     /// journal it would take that one back.
     pub fn promising(&self) -> Ballot {
-        let promised = self.ballots.promised();
-        let in_flight = self.ballots.in_flight().map(|pending| pending.ballot);
-        in_flight
-            .filter(|ballot| {
-                ballot
-                    .compare_same_epoch(&promised)
-                    .is_some_and(|o| o.is_gt())
-            })
-            .unwrap_or(promised)
+        self.ballots.promising()
     }
 
     /// The frame ballot that it can step into, once: its campaign came to it, or
     /// it has executed to where the log of the Sync that it holds starts. The driver
-    /// makes a [`crate::frames::crossing::Crossing`] of it.
+    /// makes a [`crate::frames::crossing::Crossing`] of it. A campaign that ended before
+    /// that takes its step with it: this replica is a follower again, and takes pages.
     pub fn take_frame_step(&mut self) -> Option<FrameStep> {
         let promised = self.promising();
+        let campaigns = self.campaign.as_ref().map(Campaign::ballot);
+        self.first_frame
+            .step
+            .take_if(|step| campaigns != Some(step.ballot()));
         self.lay_out_again();
         if let Some(step) = self.first_frame.step.take() {
             self.first_frame.taken = true;
@@ -539,6 +536,15 @@ impl Follower {
         let sync = self.first_frame.sync.as_ref()?;
         let behind = self.learner.executed_through().get() < sync.start().get();
         (behind && sync.ballot() == self.ballots.promised()).then_some(sync.ballot().leader)
+    }
+
+    /// Whether only what others executed takes it to a frame ballot: to the start of the
+    /// log whose Sync it holds, or as far as those that its campaign counts.
+    pub(super) fn pulls_for_first_frame(&self) -> bool {
+        self.before_the_log().is_some()
+            || self.campaign.is_some()
+                && !self.campaigns_without_pages()
+                && self.furthest().is_some()
     }
 
     /// The voter furthest ahead of those that reported, if it is ahead of this one.

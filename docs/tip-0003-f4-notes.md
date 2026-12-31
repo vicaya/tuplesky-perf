@@ -1,8 +1,8 @@
 # TIP-0003 notes: phase F4
 
 The first frame ballot of a running domain ([TIP-0003](tip-0003-perf2.md), Section 7).
-**Being built.** The model, the layout, both sides of the step and what joins them are
-there. The daemon drives them next.
+**Built, in review.** The model, the layout, the machines, the daemon, and a simulator
+with voters of both kinds. Jepsen and LazyFS switched running domains.
 
 ## The parts
 
@@ -140,7 +140,8 @@ reports say and one for leading by frame. Nothing sets them yet.
   step is taken. A campaign gives one step.
 - **It takes no page once it has its step.** What a page brings is compared with what the
   donor executed, and a change of role would drop that. So a voter heard of later, or a page
-  that was on its way, opens nothing any more.
+  that was on its way, opens nothing any more. A step that wasn't taken
+  ends with its campaign: the voter is a follower again then, and takes pages.
 - **It drops no reporter.** If the one furthest ahead is lost, the next campaign has a new
   ballot, which that voter doesn't answer. So the verified set of answers stays as it was.
 - **A step is for one promise.** A higher ballot can come between the selection and the
@@ -153,14 +154,21 @@ the per-command one until the step, and then takes its place.
 
 - **The per-command voter goes on until the step.** It promises, serves catch-up and
   answers for what it executed, and the crossing has nothing to write. So dropping the
-  crossing undoes nothing. It is dropped when the voter promises another ballot or
-  executes one more command.
+  crossing undoes nothing. It is dropped when the voter promises another ballot, executes
+  one more command, or takes a catch-up page, which it can once its campaign ended.
 - **A voter installs a Sync only when it has nothing left to execute.** It pulls from the
   Sync's leader as far as the log's start, and the leader says the Sync again until it is
   acknowledged, so there is no timer of its own.
 - **A Sync can come to a voter that never heard the campaign,** a deposed leader among
   them. It takes the Sync as the campaign first, by the code that answers one, and
   installs the Sync when it comes again.
+- **It takes only what is of its ballot.** The first version gave every frame message to the
+  crossing, which passes over the Sync of a newer ballot. A voter that missed that ballot's
+  campaign and had lost its leader would have waited for good. The voter by command takes
+  such a Sync now, and drops the crossing for it.
+- **It pulls at its active ballot,** also where a newer one is synchronized and not active
+  yet (#422). The first version pulled only at the synchronized one, so a voter in that
+  state never reached the log's start.
 - **The old rows go after the step, not in it.** The journal keeps the order, so a crash can
   leave the step without the deletions but not the other way around. A voter that restarts
   in a frame ballot has to delete them again (`Replica::drop_unexecuted`). The first version
@@ -185,7 +193,10 @@ follower outranked does.
 - **What a voter executed after the start is read from its store.** A pipelined store may not
   show it yet, so the step waits a turn and is tried again.
 - **A held Sync is checked again when a peer's store is recorded,** as today's are. It can be
-  with the follower, with the node or with the crossing.
+  with the follower, with the node or with the crossing. The Sync that a voter leaves its
+  log for is checked once more as it leaves, since it can have waited for the disk.
+- **What the Sync counted is learned at the step.** A store learned a turn later could come
+  after its owner's next message, which may name another one.
 - **The label moves before the turn ends.** A candidate leads as soon as it binds, and its
   batches are cut later. The first version said its old ballot's configuration in between.
 - **On restart the promise row says which voter it is.** If its synchronized ballot is the
@@ -241,3 +252,22 @@ feature on later. A restart reads its rows with the daemon's own code.
 - **One seed of 5,000 fails a debug check before any voter goes by frame:** row 5, three
   voters, seed 2033. A voter that led keeps the history of an executed command that is not
   queued to be forgotten. That is memory only, and a later sweep takes it.
+
+## Jepsen and LazyFS
+
+`coordd`'s measured build takes `COORDD_FRAMES_AFTER`: a new domain starts by command, and
+each voter turns frame ballots on that many seconds after its own start. A restarted voter
+counts again, so with kills the voters turn it on at quite different times.
+
+- **LazyFS:** the kill test of task-j05 with the switch after 10 s and 16 rounds, under both
+  profiles. Every answered put (752 and 659) was read back at every quorum.
+- **Jepsen,** 300 s at 20 operations a second, valid in every run. What each voter logs shows
+  that all of them went over while the domain served:
+
+@@TABLE@@
+
+- **What none of them reached:** the way back to a ballot by command. No voter was alone in a
+  frame ballot that the others then passed over. The simulator and the daemon's tests have it.
+- **The runs are from the fork,** whose Jepsen workflow builds the measured `coordd`. That
+  workflow has no input left for it here. When a build knows the feature, its `features`
+  input does this without a special build.
