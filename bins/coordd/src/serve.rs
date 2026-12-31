@@ -273,6 +273,9 @@ impl Frontend {
         self.frontend
             .dispatcher_mut()
             .set_answer_on_release(answer_on_release);
+        // The experiment's one change: submissions go to every voter, as task-d100's
+        // step A sends them, so the fast set can take them ahead (TIP-0003, rule 5).
+        let relay = relay && std::env::var_os("WAN_EXPERIMENT_FANOUT").is_none();
         self.frontend.dispatcher_mut().set_relay(relay);
         if self.frontend.dispatcher_mut().ballot() != active
             && let Ok(quorum) = coord_consensus::BallotConfiguration::c2_default(
@@ -7606,6 +7609,16 @@ fn endpoint(
         .and_then(|v| v.parse::<usize>().ok())
     {
         limits.stream_frames = frames.max(1);
+    }
+    // An experiment's: each stream's receive window at least so many bytes. A frame of up
+    // to 1 MiB on a stream with 256 KiB of window takes four round trips.
+    if let Some(bytes) = std::env::var("WAN_EXPERIMENT_STREAM_WINDOW")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        for lane in &mut limits.lanes {
+            lane.stream_receive_window = lane.stream_receive_window.max(bytes);
+        }
     }
     // The acknowledgement cadence asked of every peer and caller
     // (task-d70), overridden from the environment for the same reason, on

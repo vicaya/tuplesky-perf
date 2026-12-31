@@ -159,7 +159,7 @@ impl Caller {
             replica: None,
         };
         let transport = coord_transport::Transport::bind(
-            "127.0.0.1:0".parse().expect("loopback"),
+            "0.0.0.0:0".parse().expect("loopback"),
             identity,
             Arc::new(coord_membership::binder::PeerBinder::new(membership)),
             coord_transport::Limits::default(),

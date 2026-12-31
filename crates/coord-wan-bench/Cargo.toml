@@ -27,6 +27,10 @@ path = "src/bin/coord-wan-bench.rs"
 name = "coord-register"
 path = "src/bin/coord-register.rs"
 
+[[bin]]
+name = "wan-load"
+path = "src/bin/wan-load.rs"
+
 [dependencies]
 coord-types.workspace = true
 coord-harness.workspace = true
