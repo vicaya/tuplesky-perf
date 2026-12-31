@@ -142,6 +142,11 @@ reports say and one for leading by frame. Nothing sets them yet.
   donor executed, and a change of role would drop that. So a voter heard of later, or a page
   that was on its way, opens nothing any more. A step that wasn't taken
   ends with its campaign: the voter is a follower again then, and takes pages.
+- **It lets another voter stand if nobody can bring it that far.** A restored voter has
+  executed what it can't serve. The first version waited for that and campaigned anew each
+  time that its timer fired, before the others' did, so the domain had no leader. `coordd`'s
+  test of a successor with one empty voter found it, once its voters turned frame ballots
+  on. Now each second campaign is held back, as today's are after a refusal.
 - **It drops no reporter.** If the one furthest ahead is lost, the next campaign has a new
   ballot, which that voter doesn't answer. So the verified set of answers stays as it was.
 - **A step is for one promise.** A higher ballot can come between the selection and the
@@ -231,6 +236,22 @@ a Sync, so that voter would have been out of its domain for good.
   equality, and that voter never came back.
 - **The log row goes last.** A restart finds the other rows by it, and its label shows that
   they are of a ballot that the voter left.
+- **The old log stays until the new label is durable.** The label moves in memory while its
+  batch is on its way. The first version let the log go then. If that batch definitely
+  failed, the voter went back to the frame ballot's label with nothing to report for it.
+  The next selection went by that empty report and changed an order that was chosen (found
+  in review of #509).
+- **It stops at a lost batch until the old rows are gone,** as a voter in a frame ballot does.
+  The deletions rest on the label, and a later log on the deletions. The simulator crashes
+  voters but fails no batch, so it could not find this. Now a failed batch is a crash.
+- **Its report is its promise.** A per-command leader sent its Sync again only for a `Promise`,
+  which a frame voter never says. So a voter that lost the one Sync stayed out until the
+  next election. The leader takes the report for that now. A voter that restarted has no
+  report for the ballot: a new one could differ from the first, and rule 8 is proved for
+  one a promise (F3). It comes back with the next election, which its own
+  campaign brings about.
+- **Two logs agree at a position only with the same admission.** One can have decided nothing
+  for a command that the other has.
 
 ## Both kinds in one domain
 
@@ -260,11 +281,30 @@ each voter turns frame ballots on that many seconds after its own start. A resta
 counts again, so with kills the voters turn it on at quite different times.
 
 - **LazyFS:** the kill test of task-j05 with the switch after 10 s and 16 rounds, under both
-  profiles. Every answered put (752 and 659) was read back at every quorum.
+  profiles. Every answered put (1,073 and 834) was read back at every quorum.
 - **Jepsen,** 300 s at 20 operations a second, valid in every run. What each voter logs shows
   that all of them went over while the domain served:
 
-@@TABLE@@
+| Code | Workload | Voters | On after | Faults | CPU | ok | fail | info |
+|---|---|---|---|---|---|---|---|---|
+| after | append | 5 | 60 s | kill, pause, partition | EPYC 9V74 | 2,258 | 218 | 1 |
+| after | wr | 5 | 30 s | kill, pause, partition | EPYC 7763 | 3,014 | 200 | 0 |
+| after | register | 3 | 30 s | kill, pause, partition | Xeon 6975P-C | 1,005 | 507 | 10 |
+| after | append | 5 | 60 s | packets, three regions | EPYC 9V74 | 3,032 | 2,206 | 0 |
+| before | append | 5 | 60 s | kill, pause, partition | EPYC 9V74 | 2,990 | 213 | 0 |
+| before | register | 5 | 60 s | kill, pause, partition | EPYC 7763 | 1,479 | 722 | 22 |
+| before | append | 3 | 20 s | kill, pause, partition | Xeon 6975P-C | 1,647 | 141 | 0 |
+| before | append | 5 | 60 s | packets, three regions | EPYC 9V74 | 3,452 | 2,462 | 0 |
+| before | wr | 5 | 45 s | kill, pause, partition | Xeon 6975P-C | 3,619 | 183 | 1 |
+| before | append | 5 | 30 s | kill, pause, partition | EPYC 9V45 | 2,868 | 197 | 2 |
+| before | register | 3 | 30 s | kill, pause, partition | Xeon 6975P-C | 1,799 | 752 | 13 |
+| before | append | 3 | 75 s | kill, pause, partition | Xeon 6975P-C | 2,098 | 140 | 0 |
+
+  "Before" and "after" are the review's five fixes to going over and to the way back. An
+  operation that failed did not happen. Under kills most of those of `append` and `wr` are
+  clients that got no connection. With `register` and over the regions they are compares
+  that didn't match, and today's protocol over the regions has as many (3,658 ok, 2,573
+  fail).
 
 - **What none of them reached:** the way back to a ballot by command. No voter was alone in a
   frame ballot that the others then passed over. The simulator and the daemon's tests have it.
