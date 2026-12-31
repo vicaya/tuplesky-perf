@@ -102,7 +102,7 @@ impl Default for Limits {
 }
 
 /// [`Limits::keep`] of a domain. A voter that is behind by less is served from memory.
-pub const KEEP: usize = 4_096;
+pub const KEEP: usize = 64;
 
 /// [`Limits::keep_bytes`] of a domain.
 pub const KEEP_BYTES: usize = 16 * 1024 * 1024;

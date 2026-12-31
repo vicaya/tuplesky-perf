@@ -715,6 +715,9 @@ fn move_executed(
         return Ok(Vec::new());
     };
     let rows = executed_rows(&decode_log(&before)?, log, read)?;
+    if !rows.is_empty() {
+        eprintln!("frame log: {} rows moved", rows.len());
+    }
     let mut writes = Vec::with_capacity(2 * rows.len());
     for (after, row) in rows {
         let first = after.checked_next().map_err(|_| {
