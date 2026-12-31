@@ -319,7 +319,7 @@ jobs:
       - name: Build the daemon, the harness and the Jepsen client
         working-directory: tuplesky
         # coordctl too, which activates the replicated features (task-d99).
-        run: cargo build --locked --release -p coordd -p coord-harness -p coord-jepsen -p coordctl
+        run: cargo build --locked --release -p coordd -p coord-harness -p coord-jepsen -p coordctl --features coordd/frame-ballots-without-activation
       - name: Keep the head's binaries
         if: env.IN_PAIR_BASE != ''
         run: |
