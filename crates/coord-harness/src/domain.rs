@@ -1375,13 +1375,14 @@ fn provision_edge(
 /// The features a provisioned domain's genesis names, in the order a live
 /// activation would take them: each after the one it rests on
 /// (`Feature::requires`).
-pub const GENESIS_FEATURES: [coord_types::formats::Feature; 6] = [
+pub const GENESIS_FEATURES: [coord_types::formats::Feature; 7] = [
     coord_types::formats::Feature::EarlyProposal,
     coord_types::formats::Feature::ReleaseAtExecution,
     coord_types::formats::Feature::AnswerOnRelease,
     coord_types::formats::Feature::BatchedRound,
     coord_types::formats::Feature::DecidedNothing,
     coord_types::formats::Feature::SessionRetirement,
+    coord_types::formats::Feature::FrameLog,
 ];
 
 #[cfg(test)]
