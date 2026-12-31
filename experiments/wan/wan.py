@@ -197,7 +197,11 @@ class HereStreams(TupleSky):
     """As tuplesky-here, with more requests of a region on their way to the leader at once."""
     env = {"COORDD_COUNT_HERE": "1", "WAN_EXPERIMENT_UNARY_STREAMS": "1024"}
 
-SYSTEMS = {"tuplesky-here": Here, "tuplesky-here-streams": HereStreams, "tuplesky-window": Window, "quepaxa": QuePaxa, "quepaxa-placement": Placement, "etcd": Etcd, "tuplesky-relay": TupleSky, "tuplesky-fanout": FanOut}
+class HereBoth(TupleSky):
+    """As tuplesky-here-streams, with the larger stream window too."""
+    env = {**HereStreams.env, **Window.env}
+
+SYSTEMS = {"tuplesky-here-both": HereBoth, "tuplesky-here": Here, "tuplesky-here-streams": HereStreams, "tuplesky-window": Window, "quepaxa": QuePaxa, "quepaxa-placement": Placement, "etcd": Etcd, "tuplesky-relay": TupleSky, "tuplesky-fanout": FanOut}
 instance = [0]
 
 def load(system, regions, rate, secs, tag, gets=0.0, kill_at=None, kill=0):
