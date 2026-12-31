@@ -7620,6 +7620,13 @@ fn endpoint(
             lane.stream_receive_window = lane.stream_receive_window.max(bytes);
         }
     }
+    // An experiment's: how many streams at once the unary lane allows.
+    if let Some(streams) = std::env::var("WAN_EXPERIMENT_UNARY_STREAMS")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+    {
+        limits.lanes[1].max_bidi_streams = streams;
+    }
     // The acknowledgement cadence asked of every peer and caller
     // (task-d70), overridden from the environment for the same reason, on
     // both planes: `<threshold>`, `<threshold>,<max delay in

@@ -17,6 +17,8 @@ P.add_argument("--systems", default="quepaxa,quepaxa-placement,etcd,tuplesky-rel
 P.add_argument("--value-bytes", type=int, default=256)
 P.add_argument("--only", default="", help="scenarios to run, by name; all without it")
 P.add_argument("--max-callers", type=int, default=96, help="our sessions in a region, each with one request out")
+P.add_argument("--tun", action="store_true", help="delay packets in a process of ours, for a kernel without netem")
+P.add_argument("--secs", type=int, default=0)
 P.add_argument("--quick", action="store_true")
 A = P.parse_args()
 OUT, BIN = os.path.abspath(A.out), os.path.abspath(A.bin)
@@ -26,7 +28,7 @@ RTT = {}
 if A.rtt != "0":
     ab, ac, bc = map(float, A.rtt.split("/"))
     RTT = {(0, 1): ab, (0, 2): ac, (1, 2): bc}
-SECS = 2 if A.quick else 25
+SECS = A.secs or (2 if A.quick else 25)
 procs = []
 
 def sh(cmd, check=True):
@@ -38,12 +40,32 @@ def sh(cmd, check=True):
 def log(*a, sep=" "):
     print(time.strftime("%H:%M:%S"), *a, sep=sep, flush=True)
 
+router = None
+
 def net_down():
+    if router:
+        router.kill()
     for i in range(3):
         sh(f"ip netns del wan{i}; ip link del wv{i}", False)
     sh("ip link del wanbr", False)
 
+def net_up_tun():
+    """Without netem: a process that carries the packets between TUN devices (delay.c)."""
+    net_down()
+    for i in range(3):
+        sh(f"ip netns add wan{i} && ip -n wan{i} link set lo up")
+    global router
+    router = subprocess.Popen([f"{BIN}/delay", *A.rtt.split("/")], stdout=open(f"{OUT}/delay.log", "wb"), stderr=subprocess.STDOUT)
+    time.sleep(0.5)
+    for i in range(3):
+        sh(f"ip -n wan{i} addr add {IP[i]}/24 dev eth0 && ip -n wan{i} link set eth0 txqueuelen 20000 up")
+    for i, j in RTT:
+        got = sh(f"ip netns exec wan{i} ping -c 4 -i 0.2 -q {IP[j]} || true").strip().splitlines()[-1:]
+        log(f"ping {R[i]}-{R[j]}: {got}")
+
 def net_up():
+    if A.tun:
+        return net_up_tun()
     net_down()
     sh("ip link add wanbr type bridge && ip link set wanbr up")
     for i in range(3):
@@ -75,6 +97,12 @@ def stop_all():
             os.killpg(p.pid, signal.SIGKILL)
         p.wait()
     procs.clear()
+    # What they started holds its ports until it is gone too.
+    for i in range(3):
+        for _ in range(100):
+            if not sh(f"ip netns pids wan{i}", False).strip():
+                break
+            time.sleep(0.1)
 
 class QuePaxa:
     protocol = "etcd"
@@ -165,7 +193,11 @@ class Window(TupleSky):
     """A stream's receive window that holds the largest frame."""
     env = {"WAN_EXPERIMENT_STREAM_WINDOW": str(2 << 20)}
 
-SYSTEMS = {"tuplesky-here": Here, "tuplesky-window": Window, "quepaxa": QuePaxa, "quepaxa-placement": Placement, "etcd": Etcd, "tuplesky-relay": TupleSky, "tuplesky-fanout": FanOut}
+class HereStreams(TupleSky):
+    """As tuplesky-here, with more requests of a region on their way to the leader at once."""
+    env = {"COORDD_COUNT_HERE": "1", "WAN_EXPERIMENT_UNARY_STREAMS": "1024"}
+
+SYSTEMS = {"tuplesky-here": Here, "tuplesky-here-streams": HereStreams, "tuplesky-window": Window, "quepaxa": QuePaxa, "quepaxa-placement": Placement, "etcd": Etcd, "tuplesky-relay": TupleSky, "tuplesky-fanout": FanOut}
 instance = [0]
 
 def load(system, regions, rate, secs, tag, gets=0.0, kill_at=None, kill=0):
