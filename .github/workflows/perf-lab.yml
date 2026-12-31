@@ -1,4 +1,4 @@
-# THROWAWAY, for the fork only: the code before TIP-0003's F4 against the code with it,
+# THROWAWAY, for the fork only: the code before TIP-0003's memory cut (task-d194) against the code with it,
 # each in its ordinary build and in the measured one, taking turns on one runner.
 name: perf-lab
 
@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       base:
-        default: "a8cf2bcccc0296b3965022b977c90d1dc8442e7c"
+        default: "15c70193ee68b0a5ad4f4eb8d65d610fe1db4f2b"
       rounds:
         default: "6"
       ops:
@@ -112,7 +112,9 @@ jobs:
           lab writes-30 --callers 30 --ops $((OPS / 2)) --mix put=100
           lab mixed-30 --callers 30 --ops $((OPS / 2))
           lab writes-1 --callers 1 --ops $((OPS / 20)) --warmup 200 --mix put=100
-          lab writes-120-disk --callers 120 --ops "$OPS" --mix put=100 --state "$RUNNER_TEMP/state"
+          # How memory goes with the length of the log.
+          ROUNDS=2
+          lab writes-120-long --callers 120 --ops $((OPS * 6)) --mix put=100
           exit $failed
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: always()
