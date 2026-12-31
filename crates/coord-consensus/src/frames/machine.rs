@@ -406,8 +406,13 @@ pub struct Machine {
 
 /// So many, and a sixteenth more. A voter drops the sixteenth in one turn, and its store
 /// moves their rows in one batch, so a command that comes then waits for that.
-const fn and_more(n: usize) -> usize {
-    let more = n / 16;
+fn and_more(n: usize) -> usize {
+    static PART: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let part = *PART.get_or_init(|| {
+        let part = std::env::var("COORDD_DROP").ok();
+        part.and_then(|p| p.parse().ok()).unwrap_or(16)
+    });
+    let more = n / part;
     n.saturating_add(if more == 0 { 1 } else { more })
 }
 

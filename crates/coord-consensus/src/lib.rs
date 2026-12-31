@@ -117,6 +117,7 @@
 #![warn(missing_docs)]
 #![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 extern crate alloc;
+extern crate std;
 
 /// A closure with its contract, which only Verus reads: a `verus_spec`
 /// attribute on an expression, which stable Rust does not take.

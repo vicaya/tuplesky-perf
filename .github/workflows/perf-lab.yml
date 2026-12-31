@@ -1,0 +1,134 @@
+# THROWAWAY, for the fork only: the code before TIP-0003's memory cut (task-d194) against the code with it,
+# each in its ordinary build and in the measured one, taking turns on one runner.
+name: perf-lab
+
+on:
+  workflow_dispatch:
+    inputs:
+      base:
+        default: "15c70193ee68b0a5ad4f4eb8d65d610fe1db4f2b"
+      rounds:
+        default: "6"
+      ops:
+        description: "Operations a run at 120 callers"
+        default: "60000"
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: perf-lab-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  build:
+    name: build ${{ matrix.side }} (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
+        side: [base, head]
+    runs-on: ${{ matrix.arch == 'x86_64' && 'ubuntu-24.04' || 'ubuntu-24.04-arm' }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+          ref: ${{ matrix.side == 'base' && inputs.base || github.sha }}
+      - run: rustup show active-toolchain || rustup toolchain install
+      - name: Build
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin/plain" "$RUNNER_TEMP/bin/frames"
+          cargo build --locked --release -p coord-harness -p coord-wan-bench
+          cargo build --locked --release -p coordd
+          cp target/release/coordd "$RUNNER_TEMP/bin/plain/"
+          cargo build --locked --release -p coordd --features frame-ballots-without-activation
+          cp target/release/coordd "$RUNNER_TEMP/bin/frames/"
+          for d in plain frames; do cp target/release/{coord-harness,coord-wan-bench} "$RUNNER_TEMP/bin/$d/"; done
+          strip --strip-debug "$RUNNER_TEMP"/bin/*/coord*
+          sha256sum "$RUNNER_TEMP"/bin/*/*
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: bin-${{ matrix.side }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/bin
+          retention-days: 7
+
+  measure:
+    name: measure (${{ matrix.arch }} ${{ matrix.shard }})
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+        include:
+          - { arch: aarch64, shard: 1 }
+          - { arch: aarch64, shard: 2 }
+    runs-on: ${{ matrix.arch == 'x86_64' && 'ubuntu-24.04' || 'ubuntu-24.04-arm' }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+      - name: Fetch the builds
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" \
+            --pattern 'bin-*-${{ matrix.arch }}' --dir "$RUNNER_TEMP/bin"
+          cd "$RUNNER_TEMP/bin"
+          for side in base head; do mv bin-$side-${{ matrix.arch }} $side; done
+          # One client for every side.
+          for d in base/plain base/frames head/frames; do cp head/plain/coord-wan-bench $d/; done
+          chmod +x */*/coord*
+          cp -r base/frames base/again
+          for part in 8 16 64; do
+            cp -r head/frames head/drop$part
+            mv head/drop$part/coordd head/drop$part/coordd.real
+            printf '#!/bin/sh\nCOORDD_DROP=%s exec %s "$@"\n' $part "$PWD/head/drop$part/coordd.real" > head/drop$part/coordd
+            chmod +x head/drop$part/coordd
+          done
+      - name: Measure
+        env:
+          ROUNDS: ${{ inputs.rounds }}
+          OPS: ${{ inputs.ops }}
+        run: |
+          bin=$RUNNER_TEMP/bin; out=$RUNNER_TEMP/lab; mkdir -p "$out"
+          model=$(lscpu | sed -n 's/^Model name: *//p' | head -n 1); echo "$model" | tee "$out/cpu"
+          sudo sysctl -w net.core.rmem_max=16777216 net.core.wmem_max=16777216
+          w=@runtime.worker_threads=1
+          failed=0
+          lab() { # NAME, then lab.py's arguments
+            name=$1; shift
+            python3 scripts/bench/lab.py --out "$out/$name" --rounds "$ROUNDS" \
+              --server-cpus 0-2 --client-cpus 3 --reference "base$w" \
+              --side "base$w=$bin/base/frames" --side "drop8$w=$bin/head/drop8" \
+              --side "drop16$w=$bin/head/drop16" --side "drop64$w=$bin/head/drop64" \
+              --side "again$w=$bin/base/again" "$@" \
+              || { echo "$name has a round without a reading"; failed=1; }
+            # The logs of the rounds that failed.
+            find "$out/$name" -name reading.json -printf '%h\n' | xargs -r rm -rf
+            { echo "### $name, $model"; echo; cat "$out/$name/table.md" || true; echo; } >> "$GITHUB_STEP_SUMMARY"
+          }
+          lab writes-120 --callers 120 --ops "$OPS" --mix put=100
+          lab mixed-120 --callers 120 --ops "$OPS"
+          lab writes-30 --callers 30 --ops $((OPS / 2)) --mix put=100
+          lab mixed-30 --callers 30 --ops $((OPS / 2))
+          # How memory goes with the length of the log.
+          ROUNDS=2
+          lab writes-120-long --callers 120 --ops $((OPS * 6)) --mix put=100
+          exit $failed
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: lab-${{ matrix.arch }}-${{ matrix.shard }}
+          path: |
+            ${{ runner.temp }}/lab/cpu
+            ${{ runner.temp }}/lab/*/readings.json
+            ${{ runner.temp }}/lab/*/table.md
+            ${{ runner.temp }}/lab/*/**/*.log
