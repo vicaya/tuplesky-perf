@@ -145,6 +145,10 @@ pub struct Limits {
     /// The congestion controller every connection of this endpoint runs
     /// for what it sends. [`Congestion::Cubic`] by default.
     pub congestion: Congestion,
+    /// What the congestion window of a connection never falls below, in
+    /// bytes, for what this endpoint sends. 0, the default, leaves it to
+    /// the controller, whose own floor is two packets.
+    pub window_floor: u64,
     /// The round trip a connection assumes until it has measured one.
     /// `None` keeps quinn's 333 ms (RFC 9002, Section 6.2.2).
     pub initial_rtt: Option<Duration>,
@@ -359,6 +363,7 @@ impl Default for Limits {
             ack_frequency: Some(AckFrequency::DEFAULT),
             reordering: Reordering::QUIC,
             congestion: Congestion::Cubic,
+            window_floor: 0,
             initial_rtt: None,
             udp_receive_buffer: Some(UDP_BUFFER),
             udp_send_buffer: Some(UDP_BUFFER),

@@ -1,7 +1,7 @@
-name: loss-lab
+name: floor-lab
 on:
   push:
-    branches: [perf/f6-loss]
+    branches: [perf/f6-loss2]
 
 permissions:
   contents: read
@@ -16,8 +16,47 @@ env:
   ROUNDS: ${{ inputs.rounds || '3' }}
 
 jobs:
+  build:
+    name: build ${{ matrix.side }} (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64]
+        side: [head]
+    runs-on: ${{ matrix.arch == 'x86_64' && 'ubuntu-24.04' || 'ubuntu-24.04-arm' }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+          ref: ${{ matrix.side == 'base' && env.BASE || github.sha }}
+      - name: Install the exact Rust toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          key: perf-lab-${{ matrix.side }}-${{ matrix.arch }}
+      - name: Build
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          if [ ${{ matrix.side }} = head-pgo ]; then
+            scripts/build/pgo.sh "$RUNNER_TEMP/bin"
+          else
+            cargo build --locked --release -p coordd
+            cp target/release/coordd "$RUNNER_TEMP/bin/"
+          fi
+          cargo build --locked --release -p coord-harness -p coord-wan-bench
+          cp target/release/{coord-harness,coord-wan-bench} "$RUNNER_TEMP/bin/"
+          strip --strip-debug "$RUNNER_TEMP"/bin/coord*[!a]
+          ls -l "$RUNNER_TEMP/bin"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: floor-bin
+          path: ${{ runner.temp }}/bin
+          retention-days: 7
+
   measure:
     name: ${{ matrix.limit }} (${{ matrix.arch }} ${{ matrix.shard }})
+    needs: build
     strategy:
       fail-fast: false
       # GitHub gives an x86_64 job an Intel or an AMD machine, and does not
@@ -42,6 +81,8 @@ jobs:
         run: |
           gh run download 53046703832 --repo "$GITHUB_REPOSITORY" \
             --pattern 'perf-lab-bin-*-${{ matrix.arch }}' --dir "$RUNNER_TEMP/bin"
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name floor-bin --dir "$RUNNER_TEMP/floor"
+          chmod +x "$RUNNER_TEMP"/floor/*
       - name: Fetch etcd and build its client
         run: |
           cd "$RUNNER_TEMP/bin"
@@ -71,26 +112,23 @@ jobs:
       - name: Measure
         run: |
           bin=$RUNNER_TEMP/bin
-          mkdir -p "$bin/ackd1" && cp "$bin"/head-pgo/* "$bin/ackd1/" && mv "$bin/ackd1/coordd" "$bin/ackd1/coordd.real"
-          printf '#!/bin/sh\nCOORDD_ACK_FREQUENCY=8,1000 exec "%s" "$@"\n' "$bin/ackd1/coordd.real" > "$bin/ackd1/coordd"
-          chmod +x "$bin/ackd1/coordd"
-          p="$bin/head-pgo"; w=runtime.worker_threads=0
+          p=$RUNNER_TEMP/floor; w=runtime.worker_threads=0
           lab() { # NAME, then lab.py's arguments
             name=$1; shift
             python3 scripts/bench/lab.py --out "$RUNNER_TEMP/lab/$name" --rounds 3 \
               --server-cpus 0-2 --client-cpus 3 \
-              --side "alpha2=$bin/base" --side "pgo@$w=$p" \
-              --side "ack0@$w,COORDD_ACK_FREQUENCY=0=$p" --side "ackd1@$w=$bin/ackd1" \
-              --side "bbr@$w,COORDD_CONGESTION=bbr=$p" --side "ack0bbr@$w,COORDD_ACK_FREQUENCY=0,COORDD_CONGESTION=bbr=$p" \
+              --side "alpha2=$bin/base" --side "f0@$w=$p" --side "f64@$w,COORDD_WINDOW_FLOOR=65536=$p" \
+              --side "f128@$w,COORDD_WINDOW_FLOOR=131072=$p" --side "f256@$w,COORDD_WINDOW_FLOOR=262144=$p" \
               --side "etcd=$bin/etcd" "$@" || failed=1
             { echo "### ${{ matrix.limit }}: $name — $MODEL"; echo; cat "$RUNNER_TEMP/lab/$name/table.md" || true; echo; } \
               | tee -a "$RUNNER_TEMP/lab/summary.md" >> "$GITHUB_STEP_SUMMARY"
           }
           failed=0
           mkdir -p "$RUNNER_TEMP/lab"
-          lab mixed-120-rtt40-loss --callers 120 --ops 15000 --rtt-ms 40 --loss 0.1%
-          lab mixed-120-rtt40 --callers 120 --ops 15000 --rtt-ms 40
-          lab mixed-120 --callers 120 --ops 40000
+          lab loss01 --callers 120 --ops 15000 --rtt-ms 40 --loss 0.1%
+          lab rate50 --callers 120 --ops 10000 --rtt-ms 40 --rate 50mbit --queue 200
+          lab rate20 --callers 120 --ops 6000 --rtt-ms 40 --rate 20mbit --queue 200
+          lab loss1 --callers 120 --ops 6000 --rtt-ms 40 --loss 1%
           cat "$RUNNER_TEMP/lab/summary.md"
           exit $failed
       - name: Keep the readings and the servers' logs

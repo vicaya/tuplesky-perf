@@ -132,8 +132,8 @@ class Link:
     """A round trip between servers: what goes from one to another is marked
     by its ports and leaves through a delayed band of the loopback's queue."""
 
-    def __init__(self, rtt_ms, loss):
-        self.rtt_ms, self.loss = rtt_ms, loss
+    def __init__(self, rtt_ms, loss, rate, queue):
+        self.rtt_ms, self.loss, self.rate, self.queue = rtt_ms, loss, rate, queue
 
     def up(self, rules, ports):
         if not self.rtt_ms:
@@ -145,8 +145,8 @@ class Link:
         subprocess.run(["sudo", "nft", "-f", "-"], input=table, text=True, check=True)
         tc = ["sudo", "tc", "qdisc", "add", "dev", "lo"]
         subprocess.run([*tc, "root", "handle", "1:", "prio", "bands", "3", "priomap", *["0"] * 16], check=True)
-        subprocess.run([*tc, "parent", "1:2", "netem", "limit", "200000", "delay", f"{self.rtt_ms / 2}ms",
-                        *(["loss", self.loss] if self.loss else [])], check=True)
+        subprocess.run([*tc, "parent", "1:2", "netem", "limit", self.queue, "delay", f"{self.rtt_ms / 2}ms",
+                        *(["loss", self.loss] if self.loss else []), *(["rate", self.rate] if self.rate else [])], check=True)
 
     def down(self):
         if self.rtt_ms:
@@ -301,7 +301,7 @@ def one(a, round_, name, side, run_dir, state):
         (state / f"n{i}").symlink_to(store)
     run_dir.mkdir(parents=True, exist_ok=True)
     pids = side.up(a, state)
-    link = Link(a.rtt_ms, a.loss)
+    link = Link(a.rtt_ms, a.loss, a.rate, a.queue)
     try:
         link.up(side.link_rules, side.server_ports)
         idle = [memory(p) for p in pids]
@@ -414,6 +414,8 @@ def main():
     p.add_argument("--profile", default="replay", choices=("replay", "strict"))
     p.add_argument("--workers", type=int, default=0, help="Tokio workers a voter; 0 leaves the daemon's default")
     p.add_argument("--rtt-ms", type=float, default=0, help="round trip between any two servers")
+    p.add_argument("--rate", default="")
+    p.add_argument("--queue", default="200000")
     p.add_argument("--loss", default="", help="loss each way between servers, as netem takes it (0.1%%)")
     p.add_argument("--server-cpus", default="")
     p.add_argument("--client-cpus", default="")

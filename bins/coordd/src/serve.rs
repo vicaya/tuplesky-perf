@@ -7858,6 +7858,12 @@ fn endpoint(
             ),
         }
     }
+    if let Some(floor) = std::env::var("COORDD_WINDOW_FLOOR")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        limits.window_floor = floor;
+    }
     // `<milliseconds>`, from 1 to 1000.
     if let Ok(value) = std::env::var("COORDD_INITIAL_RTT") {
         match initial_rtt(&value) {

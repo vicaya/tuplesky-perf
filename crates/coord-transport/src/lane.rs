@@ -10,7 +10,8 @@ use std::sync::Arc;
 use coord_types::wire_v1::{HelloV1, PeerRole};
 use quinn::VarInt;
 
-use crate::config::{Congestion, Limits};
+use crate::config::Limits;
+use crate::floor;
 
 /// One traffic lane of a peer link.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -217,12 +218,7 @@ pub fn transport_config(
     limits: &Limits,
 ) -> Result<Arc<quinn::TransportConfig>, String> {
     let reordering = limits.reordering;
-    let congestion: Arc<dyn quinn::congestion::ControllerFactory + Send + Sync> =
-        match limits.congestion {
-            Congestion::Cubic => Arc::new(quinn::congestion::CubicConfig::default()),
-            Congestion::Bbr => Arc::new(quinn::congestion::BbrConfig::default()),
-            Congestion::NewReno => Arc::new(quinn::congestion::NewRenoConfig::default()),
-        };
+    let congestion = floor::factory(limits.congestion, limits.window_floor);
     let mut transport = quinn::TransportConfig::default();
     transport
         .max_concurrent_uni_streams(VarInt::from_u32(lane.max_uni_streams))

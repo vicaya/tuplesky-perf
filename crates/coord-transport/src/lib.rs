@@ -41,6 +41,7 @@ mod arrive;
 pub mod budget;
 pub mod config;
 pub mod endpoint;
+mod floor;
 pub mod frames;
 pub mod gate;
 pub mod identity;
