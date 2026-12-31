@@ -4950,6 +4950,16 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
                 let answered = self.frontend.counts.answered_here;
                 if answered.is_power_of_two() {
                     eprintln!("this voter decided and answered {answered} command(s) itself");
+                    // An experiment's: said in one file too, for a test that keeps no logs.
+                    if let Some(path) = std::env::var_os("WAN_EXPERIMENT_SAID")
+                        && let Ok(mut file) = std::fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(path)
+                    {
+                        use std::io::Write as _;
+                        let _ = writeln!(file, "{} answered {answered}", std::process::id());
+                    }
                 }
                 self.answer(delivery);
             }

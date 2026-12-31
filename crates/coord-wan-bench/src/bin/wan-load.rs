@@ -92,7 +92,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let (rx, samples) = (Arc::clone(&rx), Arc::clone(&samples));
         workers.push(tokio::spawn(async move {
             loop {
-                let Some((due, request)) = rx.lock().await.recv().await else { break };
+                let Some((due, request)) = rx.lock().await.recv().await else {
+                    break;
+                };
                 let answer = caller.ask(&request, Duration::from_secs(8)).await;
                 let done = start.elapsed().as_micros();
                 let outcome = match answer {
