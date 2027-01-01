@@ -1,0 +1,40 @@
+name: killloop
+on:
+  push:
+    branches: [perf/killloop]
+permissions:
+  contents: read
+jobs:
+  loop:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
+        jobs: [4]
+        include:
+          - { part: 21, jobs: 8 }
+          - { part: 22, jobs: 8 }
+          - { part: 23, jobs: 8 }
+          - { part: 24, jobs: 8 }
+          - { part: 25, jobs: 12 }
+          - { part: 26, jobs: 12 }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: lscpu | grep "Model name"; df -h .
+      - run: cargo test --locked -p coordd --test cli --no-run
+      - name: loop
+        run: |
+          bin=$(ls -t target/debug/deps/cli-* | grep -v '\.d$' | head -1)
+          cd bins/coordd
+          timeout 2700 ../../scripts/killloop.sh "$PWD/../../$bin" "$RUNNER_TEMP/out" ${{ matrix.jobs }} 100 || true
+          cat "$RUNNER_TEMP/out/summary"
+          ! grep -q "exit=[1-9]" "$RUNNER_TEMP/out/summary"
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs-${{ matrix.part }}
+          path: ${{ runner.temp }}/out

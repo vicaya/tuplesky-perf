@@ -10103,6 +10103,8 @@ struct Recorded {
     history: coord_oracle::History,
     tick: u64,
     next: coord_oracle::OpId,
+    /// What came instead of the last answer that did not.
+    unanswered: String,
 }
 
 #[cfg(debug_assertions)]
@@ -10131,8 +10133,18 @@ impl Recorded {
             retry,
             op,
         });
-        let answer = try_ask(&caller.connection, frame).await.ok().flatten()?;
-        let response = observed(&answer)?;
+        let asked = std::time::Instant::now();
+        let answer = match try_ask(&caller.connection, frame).await {
+            Ok(Some(answer)) => answer,
+            other => {
+                self.unanswered = format!("{other:?} after {:?}", asked.elapsed());
+                return None;
+            }
+        };
+        let Some(response) = observed(&answer) else {
+            self.unanswered = format!("{:?}", response_of(&answer).outcome);
+            return None;
+        };
         let tick = self.tick();
         self.history.push(coord_oracle::Observation::Respond {
             id,
@@ -10656,10 +10668,18 @@ async fn voters_killed_mid_write_keep_every_answer(
         for (read, key, value, put) in reads {
             read_sequence += 1;
             let frame = reader.frame(read_sequence, &read, read_sequence - 1);
-            let read = recorded
-                .ask(&reader, &frame, None, read)
-                .await
-                .unwrap_or_else(|| panic!("voters {} and {} did not answer a read", a + 1, b + 1));
+            let Some(read) = recorded.ask(&reader, &frame, None, read).await else {
+                panic!(
+                    "voters {} and {} did not answer read {read_sequence}: {}\n-- {} --\n{}\n-- {} --\n{}",
+                    a + 1,
+                    b + 1,
+                    recorded.unanswered,
+                    a + 1,
+                    pair[0].said(),
+                    b + 1,
+                    pair[1].said()
+                );
+            };
             let coord_oracle::Outcome::Range { items, .. } = &read.outcome else {
                 panic!("a read answered {read:?}");
             };
