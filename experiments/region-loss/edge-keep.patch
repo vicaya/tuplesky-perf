@@ -1,0 +1,137 @@
+diff --git a/adapters/kine/backend/window_test.go b/adapters/kine/backend/window_test.go
+index 708d60ec..cbdeae37 100644
+--- a/adapters/kine/backend/window_test.go
++++ b/adapters/kine/backend/window_test.go
+@@ -1,6 +1,7 @@
+ package backend_test
+ 
+ import (
++	"context"
+ 	"fmt"
+ 	"sync"
+ 	"testing"
+@@ -152,3 +153,47 @@ func TestACallResolvesInASlotOfItsOwn(t *testing.T) {
+ 		t.Fatal("no request was answered as pending")
+ 	}
+ }
++
++// A caller that gives up on its request leaves the connection to the
++// others: theirs are answered on it, and none has to ask again.
++func TestACallerThatGivesUpCostsTheOthersNothing(t *testing.T) {
++	br := startBridge(t, bridgeOptions{frameTimeout: time.Minute})
++	hold := func(call func()) chan struct{} {
++		held := make(chan struct{})
++		br.domain.HoldOnce.Store(&held)
++		go call()
++		for br.domain.HoldOnce.Load() != nil {
++			time.Sleep(time.Millisecond)
++		}
++		return held
++	}
++	binds := br.domain.Binds.Load()
++	br.resetTrace()
++	slow, gone := make(chan error, 1), make(chan error, 1)
++	others := hold(func() {
++		_, err := br.backend.Create(ctxT(t), "/registry/slow", []byte("v"), 0)
++		slow <- err
++	})
++	ctx, giveUp := context.WithCancel(ctxT(t))
++	its := hold(func() {
++		_, _, err := br.backend.Get(ctx, "/registry/other", 0, false)
++		gone <- err
++	})
++	giveUp()
++	if err := <-gone; status.Code(err) != codes.Canceled {
++		t.Errorf("the one that gave up: %v", err)
++	}
++	close(others)
++	if err := <-slow; err != nil {
++		t.Errorf("the other: %v", err)
++	}
++	close(its)
++	for _, l := range br.domain.Log() {
++		if l.Kind == "resolve" {
++			t.Errorf("the other had to ask again: %+v", l)
++		}
++	}
++	if now := br.domain.Binds.Load(); now != binds {
++		t.Errorf("%d new connections", now-binds)
++	}
++}
+diff --git a/adapters/kine/client/client.go b/adapters/kine/client/client.go
+index 5062995a..b518df87 100644
+--- a/adapters/kine/client/client.go
++++ b/adapters/kine/client/client.go
+@@ -603,6 +603,25 @@ func (c *Client) drop(failed *quic.Conn) {
+ 	c.dropLane(LaneUnary, failed)
+ }
+ 
++// silence is how long a connection may bring nothing at all, not even an
++// acknowledgement of what was sent on it, before a request that gets no
++// answer takes it to be dead.
++const silence = time.Second
++
++// lost is called for a request that got no answer on `conn`, which had
++// received `heard` packets when it `began`. All requests share the
++// connection, so closing it costs every other one its answer. One whose
++// time ran out, or whose caller gave up, says nothing about a connection
++// that still brings packets: then only the request ends. Otherwise the
++// connection is dropped and the next call reconnects.
++func (c *Client) lost(request context.Context, conn *quic.Conn, began time.Time, heard uint64) {
++	if request.Err() != nil && conn.Context().Err() == nil &&
++		(time.Since(began) < silence || conn.ConnectionStats().PacketsReceived > heard) {
++		return
++	}
++	c.drop(conn)
++}
++
+ // dropLane closes and forgets a lane's connection (only `conn` when
+ // given, so a newer connection is kept).
+ func (c *Client) dropLane(lane Lane, conn *quic.Conn) {
+@@ -692,22 +711,31 @@ func (c *Client) Do(ctx context.Context, frame []byte) (Outcome, error) {
+ 
+ // Send sends an invocation's frame on a fresh stream and returns the
+ // outcome. The caller holds a Slot. A stream reset or a timeout is an
+-// explicit unknown outcome, never a silent success; the connection is
+-// dropped so the next call warm-reconnects with the same identity.
++// explicit unknown outcome, never a silent success. If the connection is
++// lost with it (see lost), the next call warm-reconnects with the same
++// identity.
+ func (c *Client) Send(ctx context.Context, frame []byte) (Outcome, error) {
+ 	conn, err := c.connect(ctx)
+ 	if err != nil {
+ 		return Outcome{}, err
+ 	}
++	began, heard := time.Now(), conn.ConnectionStats().PacketsReceived
+ 	streamCtx, cancel := context.WithTimeout(ctx, c.cfg.FrameTimeout)
+ 	defer cancel()
+ 	stream, err := conn.OpenStreamSync(streamCtx)
+ 	if err != nil {
+-		c.drop(conn)
++		c.lost(streamCtx, conn, began, heard)
+ 		return Outcome{Unknown: true}, nil
+ 	}
++	// A caller that gives up gives up its slot, and the frontend hears that
++	// nobody waits for the answer.
++	stop := context.AfterFunc(streamCtx, func() {
++		stream.CancelRead(0)
++		stream.CancelWrite(0)
++	})
++	defer stop()
+ 	if err := writeFrameWithin(streamCtx, stream, frame); err != nil {
+-		c.drop(conn)
++		c.lost(streamCtx, conn, began, heard)
+ 		return Outcome{Unknown: true}, nil
+ 	}
+ 	_ = stream.Close()
+@@ -715,8 +743,8 @@ func (c *Client) Send(ctx context.Context, frame []byte) (Outcome, error) {
+ 	if err != nil {
+ 		// The request was sent but no response was established: a reset,
+ 		// a timeout or a dropped connection is an explicit unknown
+-		// outcome, never a silent success. Drop for a warm reconnect.
+-		c.drop(conn)
++		// outcome, never a silent success.
++		c.lost(streamCtx, conn, began, heard)
+ 		return Outcome{Unknown: true}, nil
+ 	}
+ 	msg, err := wire.Decode(resp)

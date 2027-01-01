@@ -1,0 +1,66 @@
+diff --git a/bins/coordd/src/election.rs b/bins/coordd/src/election.rs
+index 0637583b..e0b46067 100644
+--- a/bins/coordd/src/election.rs
++++ b/bins/coordd/src/election.rs
+@@ -40,6 +40,16 @@ use coord_types::ids::{Ballot, ReplicaId};
+ /// before jitter.
+ pub const PATIENCE: Duration = Duration::from_secs(1);
+ 
++/// Experiment: a number from the environment, or what the code has.
++pub fn setting(name: &str) -> Option<u64> {
++    std::env::var(name).ok().and_then(|v| v.parse().ok())
++}
++
++/// Experiment: [`PATIENCE`], or `COORDD_PATIENCE_MS`.
++pub fn patience() -> Duration {
++    setting("COORDD_PATIENCE_MS").map_or(PATIENCE, Duration::from_millis)
++}
++
+ /// The longest wait between campaigns that did not produce a leader.
+ pub const CEILING: Duration = Duration::from_secs(16);
+ 
+@@ -81,8 +91,8 @@ pub struct Election {
+ impl Election {
+     /// A schedule for the voter with this salt, which has a leader until
+     /// first observed otherwise.
+-    pub const fn new(salt: u64) -> Self {
+-        Self::with_bounds(salt, PATIENCE, CEILING)
++    pub fn new(salt: u64) -> Self {
++        Self::with_bounds(salt, patience(), CEILING)
+     }
+ 
+     /// The same, with its own patience and ceiling.
+diff --git a/bins/coordd/src/serve.rs b/bins/coordd/src/serve.rs
+index 44fa32f8..e1d78ffa 100644
+--- a/bins/coordd/src/serve.rs
++++ b/bins/coordd/src/serve.rs
+@@ -4525,7 +4525,7 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
+             // is still refused. Woken on the asks' interval.
+             match (voter.node().machine().report_wait(), self.report_wait) {
+                 (Some((ballot, _)), Some((waiting, since))) if waiting == ballot => {
+-                    if now.duration_since(since) >= crate::election::PATIENCE {
++                    if now.duration_since(since) >= crate::election::patience() {
+                         self.report_wait = None;
+                         out.absorb(voter.end_report_wait()?);
+                     }
+@@ -7728,6 +7728,20 @@ fn endpoint(
+     // the semantic limits the configuration states are the frontend's,
+     // and are enforced where the meaning is, not at the framing.
+     let mut limits = coord_transport::Limits::node();
++    // Experiment: how soon a dead peer is noticed, and how many requests a
++    // connection carries at a time.
++    let setting = crate::election::setting;
++    if let Some(ms) = setting("COORDD_IDLE_MS") {
++        limits.idle_timeout = std::time::Duration::from_millis(ms);
++    }
++    if let Some(ms) = setting("COORDD_KEEP_ALIVE_MS") {
++        limits.keep_alive = std::time::Duration::from_millis(ms);
++    }
++    if let Some(n) = setting("COORDD_UNARY_STREAMS").and_then(|n| u32::try_from(n).ok()) {
++        limits.max_bidi_streams = n;
++        limits.max_inflight = n;
++        limits.lanes[coord_transport::Lane::Unary.index()].max_bidi_streams = n;
++    }
+     // A test build can shorten the connection age cap, so the test that
+     // shows a capped connection is dialled again (task-d03) does not wait
+     // the twelve hours a real one lasts. Compiled out of a release build:

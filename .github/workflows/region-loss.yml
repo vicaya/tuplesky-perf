@@ -15,10 +15,11 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  SOURCE: f328ed25 # claude/trusting-albattani-tn3ca2 of tuplesky/tuplesky
-  EDGE: 076fa5b6 # claude/fix-client-window-lockout of tuplesky/tuplesky (its issue 538)
-  # Three edges: "main", without the fix; "renew", with it; and "slot", which also takes a
-  # sequence only once it has a slot to send it in (edge-slot.patch).
+  SOURCE: 2ec3a860 # main of tuplesky/tuplesky: the voters, and the edge "main"
+  BEFORE: ade0a13c # main before its pull request 540: the edge "before"
+  # The third edge, "keep", is main's with edge-keep.patch: a request without an answer
+  # leaves the connection to the others. What coordd-knobs.patch and edge-knobs.patch add
+  # does nothing unless the environment sets it, but for a line when an edge closes a connection.
   K3S: v1.34.2+k3s1
   KUBE: v1.34.2
   KWOK: v0.7.0
@@ -34,13 +35,13 @@ jobs:
         run: |
           mkdir bin
           git clone -q --filter=blob:none https://github.com/tuplesky/tuplesky ../src && git -C ../src checkout -q "$SOURCE"
-          (cd ../src && git apply "$GITHUB_WORKSPACE/experiments/region-loss/coordd.patch" &&
+          x=$GITHUB_WORKSPACE/experiments/region-loss out=$GITHUB_WORKSPACE/bin
+          edge() { (cd adapters/kine && go build -o "$out/kine-coord-$1" ./cmd/kine-coord); }
+          (cd ../src && git apply "$x/coordd-knobs.patch" &&
             cargo build --locked --release -p coordd -p coord-harness &&
-            cd adapters/kine && go build -o "$GITHUB_WORKSPACE/bin/kine-coord-main" ./cmd/kine-coord &&
-            git worktree add -q ../../../edge "$EDGE" && cd ../../../edge/adapters/kine &&
-            go build -o "$GITHUB_WORKSPACE/bin/kine-coord-renew" ./cmd/kine-coord &&
-            git apply "$GITHUB_WORKSPACE/experiments/region-loss/edge-slot.patch" &&
-            go build -o "$GITHUB_WORKSPACE/bin/kine-coord-slot" ./cmd/kine-coord)
+            git apply "$x/edge-knobs.patch" && edge main &&
+            git apply -R "$x/edge-knobs.patch" && git apply "$x/edge-keep.patch" "$x/edge-knobs.patch" && edge keep &&
+            git worktree add -q ../before "$BEFORE" && cd ../before && git apply "$x/edge-knobs.patch" && edge before)
           cp ../src/target/release/{coordd,coord-harness} bin/
           (cd experiments/region-loss/tool && CGO_ENABLED=0 go build -o "$GITHUB_WORKSPACE/bin/tool" .)
           get() { curl -sSfL --retry 3 "$1" -o "$2"; }
@@ -68,12 +69,23 @@ jobs:
       max-parallel: 10 # others use this account's runners
       matrix:
         include:
-          - { name: kill-one-renew-1, edge: renew, args: "--mode one --nodes 3000 --pods 600" }
-          - { name: kill-one-slot-1, edge: slot, args: "--mode one --nodes 3000 --pods 600" }
-          - { name: kill-one-renew-2, edge: renew, args: "--mode one --nodes 3000 --pods 600" }
-          - { name: kill-one-slot-2, edge: slot, args: "--mode one --nodes 3000 --pods 600" }
-          - { name: kill-one-renew-3, edge: renew, args: "--mode one --nodes 3000 --pods 600" }
-          - { name: kill-one-slot-3, edge: slot, args: "--mode one --nodes 3000 --pods 600" }
+          - { name: before-1, edge: before, env: "", args: "--mode one --nodes 3000 --pods 600" }
+          - { name: main-1, edge: main, env: "", args: "--mode one --nodes 3000 --pods 600" }
+          - { name: keep-1, edge: keep, env: "", args: "--mode one --nodes 3000 --pods 600" }
+          - { name: wide-1, edge: main, env: "KINE_COORD_STREAMS=256 COORDD_UNARY_STREAMS=512", args: "--mode one --nodes 3000 --pods 600" }
+          - { name: keep-wide-1, edge: keep, env: "KINE_COORD_STREAMS=256 COORDD_UNARY_STREAMS=512", args: "--mode one --nodes 3000 --pods 600" }
+          - { name: before-2, edge: before, env: "", args: "--mode one --nodes 3000 --pods 600" }
+          - { name: main-2, edge: main, env: "", args: "--mode one --nodes 3000 --pods 600" }
+          - { name: keep-2, edge: keep, env: "", args: "--mode one --nodes 3000 --pods 600" }
+          - { name: wide-2, edge: main, env: "KINE_COORD_STREAMS=256 COORDD_UNARY_STREAMS=512", args: "--mode one --nodes 3000 --pods 600" }
+          - { name: keep-wide-2, edge: keep, env: "KINE_COORD_STREAMS=256 COORDD_UNARY_STREAMS=512", args: "--mode one --nodes 3000 --pods 600" }
+          - { name: before-3, edge: before, env: "", args: "--mode one --nodes 3000 --pods 600" }
+          - { name: main-3, edge: main, env: "", args: "--mode one --nodes 3000 --pods 600" }
+          - { name: keep-3, edge: keep, env: "", args: "--mode one --nodes 3000 --pods 600" }
+          - { name: wide-3, edge: main, env: "KINE_COORD_STREAMS=256 COORDD_UNARY_STREAMS=512", args: "--mode one --nodes 3000 --pods 600" }
+          - { name: keep-wide-3, edge: keep, env: "KINE_COORD_STREAMS=256 COORDD_UNARY_STREAMS=512", args: "--mode one --nodes 3000 --pods 600" }
+          - { name: keep-wide-fast-1, edge: keep, env: "KINE_COORD_STREAMS=256 COORDD_UNARY_STREAMS=512", args: "--mode one --nodes 3000 --pods 600 --timers 1500/300/300" }
+          - { name: keep-wide-fast-2, edge: keep, env: "KINE_COORD_STREAMS=256 COORDD_UNARY_STREAMS=512", args: "--mode one --nodes 3000 --pods 600 --timers 1500/300/300" }
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -86,7 +98,7 @@ jobs:
           }
           lscpu | grep 'Model name'; tar xzf bin.tgz; cp bin/kine-coord-${{ matrix.edge }} bin/kine-coord
       - name: Run
-        run: sudo python3 -u experiments/region-loss/demo.py --bin bin --out out ${{ matrix.args }}
+        run: sudo env ${{ matrix.env }} python3 -u experiments/region-loss/demo.py --bin bin --out out ${{ matrix.args }}
       - name: Keep
         if: always()
         run: sudo rm -rf out/data && sudo chown -R "$USER" out && gzip -q out/*.log || true
