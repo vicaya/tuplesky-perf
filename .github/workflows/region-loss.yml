@@ -15,7 +15,8 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  SOURCE: 2ec3a860 # main of tuplesky/tuplesky: the voters, and the edge "main"
+  SOURCE: 2ec3a860 # main of tuplesky/tuplesky: the edge "main"
+  VOTERS: 6f7ba7cd # claude/tip-0003-f6-default (its pull request 541): domains that decide by frame
   BEFORE: ade0a13c # main before its pull request 540: the edge "before"
   # The third edge, "keep", is main's with edge-keep.patch: a request without an answer
   # leaves the connection to the others. What coordd-knobs.patch and edge-knobs.patch add
@@ -37,8 +38,9 @@ jobs:
           git clone -q --filter=blob:none https://github.com/tuplesky/tuplesky ../src && git -C ../src checkout -q "$SOURCE"
           x=$GITHUB_WORKSPACE/experiments/region-loss out=$GITHUB_WORKSPACE/bin
           edge() { (cd adapters/kine && go build -o "$out/kine-coord-$1" ./cmd/kine-coord); }
-          (cd ../src && git apply "$x/coordd-knobs.patch" &&
+          (cd ../src && git checkout -q "$VOTERS" && git apply "$x/coordd-knobs.patch" &&
             cargo build --locked --release -p coordd -p coord-harness &&
+            git checkout -q -f "$SOURCE" &&
             git apply "$x/edge-knobs.patch" && edge main &&
             git apply -R "$x/edge-knobs.patch" && git apply "$x/edge-keep.patch" "$x/edge-knobs.patch" && edge keep &&
             git worktree add -q ../before "$BEFORE" && cd ../before && git apply "$x/edge-knobs.patch" && edge before)
@@ -69,22 +71,16 @@ jobs:
       max-parallel: 10 # others use this account's runners
       matrix:
         include:
-          - { name: fast-1, edge: main, env: "COORDD_STATUS=1", args: "--mode one --nodes 3000 --pods 600 --after 100 --timers 1500/300/300" }
-          - { name: all-fast-1, edge: main, env: "COORDD_STATUS=1 COORDD_RECOVERY_WINDOW=128 KINE_COORD_STREAMS=256 COORDD_UNARY_STREAMS=512", args: "--mode one --nodes 3000 --pods 600 --after 100 --timers 1500/300/300" }
-          - { name: fast-2, edge: main, env: "COORDD_STATUS=1", args: "--mode one --nodes 3000 --pods 600 --after 100 --timers 1500/300/300" }
-          - { name: all-fast-2, edge: main, env: "COORDD_STATUS=1 COORDD_RECOVERY_WINDOW=128 KINE_COORD_STREAMS=256 COORDD_UNARY_STREAMS=512", args: "--mode one --nodes 3000 --pods 600 --after 100 --timers 1500/300/300" }
-          - { name: fast-3, edge: main, env: "COORDD_STATUS=1", args: "--mode one --nodes 3000 --pods 600 --after 100 --timers 1500/300/300" }
-          - { name: all-fast-3, edge: main, env: "COORDD_STATUS=1 COORDD_RECOVERY_WINDOW=128 KINE_COORD_STREAMS=256 COORDD_UNARY_STREAMS=512", args: "--mode one --nodes 3000 --pods 600 --after 100 --timers 1500/300/300" }
-          - { name: all-1, edge: main, env: "COORDD_STATUS=1 COORDD_RECOVERY_WINDOW=128 KINE_COORD_STREAMS=256 COORDD_UNARY_STREAMS=512", args: "--mode one --nodes 3000 --pods 600 --after 100" }
-          - { name: all-2, edge: main, env: "COORDD_STATUS=1 COORDD_RECOVERY_WINDOW=128 KINE_COORD_STREAMS=256 COORDD_UNARY_STREAMS=512", args: "--mode one --nodes 3000 --pods 600 --after 100" }
-          - { name: fast-calm-1, edge: main, env: "COORDD_STATUS=1", args: "--mode split --beat 3 --fault none --nodes 3000 --pods 600 --timers 1500/300/300" }
-          - { name: fast-calm-2, edge: main, env: "COORDD_STATUS=1", args: "--mode split --beat 3 --fault none --nodes 3000 --pods 600 --timers 1500/300/300" }
-          - { name: beat3-split-before-1, edge: before, env: "", args: "--mode split --beat 3 --fault none --nodes 3000 --pods 600" }
-          - { name: beat3-split-main-1, edge: main, env: "", args: "--mode split --beat 3 --fault none --nodes 3000 --pods 600" }
-          - { name: beat3-split-before-2, edge: before, env: "", args: "--mode split --beat 3 --fault none --nodes 3000 --pods 600" }
-          - { name: beat3-split-main-2, edge: main, env: "", args: "--mode split --beat 3 --fault none --nodes 3000 --pods 600" }
-          - { name: beat3-split-before-3, edge: before, env: "", args: "--mode split --beat 3 --fault none --nodes 3000 --pods 600" }
-          - { name: beat3-split-main-3, edge: main, env: "", args: "--mode split --beat 3 --fault none --nodes 3000 --pods 600" }
+          - { name: frame-1, edge: main, env: "COORDD_STATUS=1", args: "--mode one --nodes 3000 --pods 600 --after 100" }
+          - { name: frame-fast-1, edge: main, env: "COORDD_STATUS=1", args: "--mode one --nodes 3000 --pods 600 --after 100 --timers 1500/300/300" }
+          - { name: frame-wide-fast-1, edge: main, env: "COORDD_STATUS=1 KINE_COORD_STREAMS=256 COORDD_UNARY_STREAMS=512", args: "--mode one --nodes 3000 --pods 600 --after 100 --timers 1500/300/300" }
+          - { name: frame-2, edge: main, env: "COORDD_STATUS=1", args: "--mode one --nodes 3000 --pods 600 --after 100" }
+          - { name: frame-fast-2, edge: main, env: "COORDD_STATUS=1", args: "--mode one --nodes 3000 --pods 600 --after 100 --timers 1500/300/300" }
+          - { name: frame-wide-fast-2, edge: main, env: "COORDD_STATUS=1 KINE_COORD_STREAMS=256 COORDD_UNARY_STREAMS=512", args: "--mode one --nodes 3000 --pods 600 --after 100 --timers 1500/300/300" }
+          - { name: frame-3, edge: main, env: "COORDD_STATUS=1", args: "--mode one --nodes 3000 --pods 600 --after 100" }
+          - { name: frame-fast-3, edge: main, env: "COORDD_STATUS=1", args: "--mode one --nodes 3000 --pods 600 --after 100 --timers 1500/300/300" }
+          - { name: frame-wide-fast-3, edge: main, env: "COORDD_STATUS=1 KINE_COORD_STREAMS=256 COORDD_UNARY_STREAMS=512", args: "--mode one --nodes 3000 --pods 600 --after 100 --timers 1500/300/300" }
+          - { name: frame-wide-1, edge: main, env: "COORDD_STATUS=1 KINE_COORD_STREAMS=256 COORDD_UNARY_STREAMS=512", args: "--mode one --nodes 3000 --pods 600 --after 100" }
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
