@@ -8775,23 +8775,28 @@ async fn asked(node: &Path, line: &str) -> std::io::Result<coordctl::admin::Answ
     .expect("the request ran")
 }
 
-/// Asks every voter to activate `feature` until the one that leads does. It is refused
-/// while the one that it rests on isn't active.
-async fn activate(cluster: &Cluster, said: &dyn Fn() -> String, feature: &str) {
+/// Asks for TIP-0003's frame ballots and for what they rest on, until the leader has
+/// taken the request for the last of them.
+///
+/// Every round asks for all of them: a leader that is only preparing one may lose its
+/// ballot, and the next one knows nothing of what it was asked.
+async fn activate_frames(cluster: &Cluster, said: &dyn Fn() -> String) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     loop {
         let mut answers = Vec::new();
-        for config in &cluster.configs {
-            let node = config.parent().expect("node dir");
-            match asked(node, &format!("feature activate {feature}")).await {
-                Ok(answer) if answer.ok => return,
-                Ok(answer) => answers.push(answer.text),
-                Err(e) => answers.push(e.to_string()),
+        for feature in ["answer-on-release", "batched-round", "frame-log"] {
+            for config in &cluster.configs {
+                let node = config.parent().expect("node dir");
+                match asked(node, &format!("feature activate {feature}")).await {
+                    Ok(answer) if answer.ok && feature == "frame-log" => return,
+                    Ok(answer) => answers.push(answer.text),
+                    Err(e) => answers.push(e.to_string()),
+                }
             }
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "{feature}: {}\n{}",
+            "{}\n{}",
             answers.join("\n"),
             said()
         );
@@ -8799,10 +8804,18 @@ async fn activate(cluster: &Cluster, said: &dyn Fn() -> String, feature: &str) {
     }
 }
 
-/// Activates TIP-0003's frame ballots, after what they rest on.
-async fn activate_frames(cluster: &Cluster, said: &dyn Fn() -> String) {
-    for feature in ["answer-on-release", "batched-round", "frame-log"] {
-        activate(cluster, said, feature).await;
+/// Has every voter decide by frame, as `all_by_frame` says: what a leader was asked is asked
+/// again until then, since it is lost with its ballot.
+async fn go_over_to_frames(
+    cluster: &Cluster,
+    said: &dyn Fn() -> String,
+    all_by_frame: &dyn Fn() -> bool,
+) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !all_by_frame() {
+        assert!(std::time::Instant::now() < deadline, "{}", said());
+        activate_frames(cluster, said).await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
 }
 
@@ -8816,14 +8829,8 @@ fn decides_by_frame(said: &str) -> bool {
 
 /// Has every voter decide by frame.
 async fn goes_over_to_frames(cluster: &Cluster, running: &[Running]) {
-    activate_frames(cluster, &|| all_said(running)).await;
-    for node in running {
-        assert!(
-            node.waits_until(60, decides_by_frame),
-            "{}",
-            all_said(running)
-        );
-    }
+    let all_by_frame = || running.iter().all(|node| decides_by_frame(&node.said()));
+    go_over_to_frames(cluster, &|| all_said(running), &all_by_frame).await;
 }
 
 /// An operator takes a running domain to frame ballots with `coordctl feature`
@@ -10425,10 +10432,10 @@ async fn voters_killed_mid_write_keep_every_answer(
         // or in it. A leader that is killed forgets what it was asked. The others are by
         // frame, however slow the machine is.
         if frames && !all_by_frame() {
-            activate_frames(&cluster, &said).await;
             if covering || plan.len() < rounds / 4 {
-                let over = |node: &Running| node.waits_until(60, decides_by_frame);
-                assert!(up().all(over), "{}", said());
+                go_over_to_frames(&cluster, &said, &all_by_frame).await;
+            } else {
+                activate_frames(&cluster, &said).await;
             }
         }
         let victim = round % 3;
