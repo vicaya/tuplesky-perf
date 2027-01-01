@@ -916,6 +916,7 @@ impl JournalRecordV1 {
             return Err(RecordError::DigestMismatch);
         }
         let record = JournalRecordV1 {
+            stub: None,
             format: wire.format,
             origin: wire.origin,
             seq: wire.seq,
