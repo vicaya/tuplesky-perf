@@ -637,6 +637,20 @@ fn encode_body(body: &RecordBody) -> Result<Vec<u8>, RecordError> {
     postcard::to_extend(body, Vec::with_capacity(len)).map_err(too_large)
 }
 
+#[derive(Clone, Copy)]
+enum Lean { Full, Once, Refer, None }
+
+fn lean() -> Lean {
+    static LEAN: std::sync::OnceLock<Lean> = std::sync::OnceLock::new();
+    *LEAN.get_or_init(|| {
+        let exe = std::env::current_exe().map(|p| std::string::ToString::to_string(&p.display())).unwrap_or_default();
+        if exe.contains("lean-once") { Lean::Once }
+        else if exe.contains("lean-refer") { Lean::Refer }
+        else if exe.contains("lean-none") { Lean::None }
+        else { Lean::Full }
+    })
+}
+
 impl JournalRecordV1 {
     /// Seal a draft at the format this build writes: validate bounds and
     /// guards, derive the digest.
@@ -680,12 +694,36 @@ impl JournalRecordV1 {
             return Err(RecordError::UnsupportedFormat { found: format });
         }
         check_body(format, &origin, seq, &predecessor, &body)?;
-        // THROWAWAY: size what journaling an execution's rows costs.
-        let stub = match &*body {
-            RecordBody::ApplicationOutcome { context, base, position, revision, result_digest, .. } => {
+        // THROWAWAY: size what journaling an execution's rows costs. The
+        // directory of the binary picks the shape, so one build serves all.
+        let stub = match (&*body, lean()) {
+            (_, Lean::Full) => None,
+            (RecordBody::ApplicationOutcome { context, base, position, revision, result_digest, updates }, lean) => {
+                static SHOWN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if updates.iter().any(|u| u.value.as_ref().is_some_and(|v| v.len() > 255))
+                    && SHOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 2
+                {
+                    let sizes: Vec<_> = updates.iter()
+                        .map(|u| (u.collection.0, u.key.len(), u.value.as_ref().map(Vec::len))).collect();
+                    std::eprintln!("THROWAWAY rows {sizes:?}");
+                }
+                let mut kept = matches!(lean, Lean::Refer);
+                let updates = if matches!(lean, Lean::None) { Vec::new() } else {
+                    updates.iter().map(|u| {
+                        let value = u.value.as_ref().map(|v| {
+                            let mut rest = &v[..];
+                            while rest.len() >= 256 {
+                                if !core::mem::replace(&mut kept, true) { break; }
+                                rest = &rest[256..];
+                            }
+                            rest.to_vec()
+                        });
+                        StoreUpdate { collection: u.collection, key: u.key.clone(), value }
+                    }).collect()
+                };
                 Some(Arc::new(RecordBody::ApplicationOutcome {
                     context: *context, base: *base, position: *position, revision: *revision,
-                    result_digest: *result_digest, updates: Vec::new(),
+                    result_digest: *result_digest, updates,
                 }))
             }
             _ => None,

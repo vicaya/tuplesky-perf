@@ -50,6 +50,7 @@
 ))]
 compile_error!("negative-control features are for tests only; a release build refuses them");
 extern crate alloc;
+extern crate std;
 
 pub mod engine;
 pub mod failure;
