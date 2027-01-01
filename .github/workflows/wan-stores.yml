@@ -1,0 +1,56 @@
+name: WAN stores
+
+# An experiment: 16 KiB values at 900 writes a second over three emulated regions, with the
+# stores of all three voters on the runner's disk or in memory, and what the disk did.
+on:
+  push:
+    branches: [claude/trusting-albattani-tn3ca2]
+    paths: [.github/workflows/wan-stores.yml]
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BEFORE: 9e511d6
+  QUEPAXA_REF: 239a9a187ef8291d1dca41077650f4e0599ab1d6
+  ETCD: v3.7.2
+
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        order: [0, 1]
+        stores: [disk, memory]
+        cell:
+          - { rtt: "70/80/140", value: 16384 }
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with: { name: bin, run-id: 53066477470, github-token: "${{ github.token }}" }
+      - name: Netem
+        run: |
+          sudo modprobe -a sch_prio sch_netem cls_u32 || {
+            sudo apt-get update -q && sudo apt-get install -yq "linux-modules-extra-$(uname -r)"
+            sudo modprobe -a sch_prio sch_netem cls_u32
+          }
+          df -h /dev/shm; mkdir -p probe && dd if=/dev/zero of=probe/f bs=16k count=4000 oflag=dsync 2>&1 | tail -1; dd if=/dev/zero of=probe/f bs=1M count=1500 oflag=direct 2>&1 | tail -1; rm -r probe
+          lscpu | grep 'Model name'; tar xzf bin.tgz
+      - name: Measure
+        run: sudo WAN_STORES=${{ matrix.stores == 'memory' && '/dev/shm' || format('{0}/out', github.workspace) }} python3 -u experiments/wan/wan.py --bin bin --out out --rtt '${{ matrix.cell.rtt }}' --order ${{ matrix.order }} --value-bytes ${{ matrix.cell.value }} --systems v-before,v-drop,v-main,quepaxa,etcd --only warm,all-100,all-300
+      - name: Results
+        if: always()
+        run: sudo chown -R "$USER" out && cat out/results.jsonl; grep -h experiment out/v-*.log | sort | uniq -c | sort -n | tail -40
+      - id: name
+        if: always()
+        run: echo "name=$(echo 'stores-${{ matrix.stores }}-${{ matrix.cell.rtt }}-${{ matrix.cell.value }}-${{ matrix.order }}' | tr / _)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with: { name: "${{ steps.name.outputs.name }}", path: out, retention-days: 14 }

@@ -214,6 +214,12 @@ class Drop(TupleSky):
 SYSTEMS |= {"v-before": Before, "v-drop": Drop, "v-main": TupleSky}
 instance = [0]
 
+def disks():
+    """What all disks have written: bytes, flushes, and the milliseconds that writes took."""
+    rows = [l.split() for l in open("/proc/diskstats")]
+    rows = [r for r in rows if os.path.exists(f"/sys/block/{r[2]}/device")]
+    return [sum(int(r[9]) * 512 for r in rows), sum(int(r[18]) for r in rows if len(r) > 19), sum(int(r[10]) for r in rows), sum(int(r[7]) for r in rows)]
+
 def load(system, regions, rate, secs, tag, gets=0.0, kill_at=None, kill=0):
     """One generator a region, at `rate` each, started together."""
     if A.only and tag not in A.only.split(","):
@@ -233,6 +239,8 @@ def load(system, regions, rate, secs, tag, gets=0.0, kill_at=None, kill=0):
                    "--callers", str(callers), "--value-bytes", str(A.value_bytes), *common]
             instance[0] += callers
         gens.append((r, path, spawn(r, cmd, f"{system.name}-load")))
+    time.sleep(max(0, begin - time.time()))
+    wrote, since = disks(), time.time()
     if kill_at is not None:
         time.sleep(max(0, begin + kill_at - time.time()))
         system.kill(kill)
@@ -241,6 +249,10 @@ def load(system, regions, rate, secs, tag, gets=0.0, kill_at=None, kill=0):
             code = p.wait(timeout=secs + 60)
         except subprocess.TimeoutExpired:
             code = "timeout"
+        if r == regions[-1]:
+            took, now = time.time() - since, disks()
+            d = [b - a for a, b in zip(wrote, now)]
+            log(f"{system.name} {tag}: {took:.0f} s, disks {d[0] / took / 1e6:.0f} MB/s, {d[1] / took:.0f} flushes/s, {d[3] / took:.0f} writes/s of {d[2] / max(1, d[3]):.1f} ms")
         procs.remove(p) if p.poll() is not None else None
         if code:
             log(f"{system.name} {tag} {R[r]}: load ended with {code}")
@@ -264,7 +276,7 @@ def load(system, regions, rate, secs, tag, gets=0.0, kill_at=None, kill=0):
 def run(name):
     system = SYSTEMS[name]()
     system.name = name
-    d = f"{OUT}/data-{name}"
+    d = f"{os.environ.get('WAN_STORES', OUT)}/data-{name}"
     os.makedirs(d, exist_ok=True)
     system.start(d)
     try:
