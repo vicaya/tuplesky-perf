@@ -72,6 +72,11 @@ What happens, with the default timers and then the short ones:
 - **The short timers** led to no campaign and no lost link in two runs with more load than the
   setup carries and no fault. Packet loss was not tried.
 
+**The two timers lead to different leaders.** With the default ones region b's voter stood alone
+and led in every run that says so, and region c was the far one. With the short ones both voters
+stood within 0.15 s, less than a message takes between them and back, and region c's led every
+time. So there region b is the far one, and the far region's figures are 20 to 21 against 7 to 9.
+
 ### Domains that decide by frame
 
 The same with the voters of tuplesky/tuplesky#541 (6f7ba7cd), all in frame ballots, and the edge
