@@ -72,5 +72,21 @@ What happens, with the default timers and then the short ones:
 - **The short timers** led to no campaign and no lost link in two runs with more load than the
   setup carries and no fault. Packet loss was not tried.
 
+### Domains that decide by frame
+
+The same with the voters of tuplesky/tuplesky#541 (6f7ba7cd), all in frame ballots, and the edge
+of `main` (run 53195526572):
+
+| | region b back | region c back |
+|---|---|---|
+| as they are | 10, 9, 10 | 19, 18, 22 |
+| 256 requests in flight at the edge, 512 at the voters | 8 | 9 |
+| `--timers 1500/300/300` | 5, 5, 6 | 3, 2, 2 |
+| both | 2, 2, 3 | 2, 3, 3 |
+
+A frame leader has no limit of 16 re-proposals, so more requests in flight don't hold up the
+takeover. With both changes the longest pause between two object writes was 2.7 to 3.3 s. No
+acknowledged write was lost in any of the ten runs.
+
 Simulated: the nodes, the pods and the distance. One machine runs everything, so CPU figures
 compare modes with each other and are not a capacity.
