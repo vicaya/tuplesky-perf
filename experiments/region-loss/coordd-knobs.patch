@@ -31,7 +31,7 @@ index 0637583b..e0b46067 100644
  
      /// The same, with its own patience and ceiling.
 diff --git a/bins/coordd/src/serve.rs b/bins/coordd/src/serve.rs
-index 44fa32f8..2c3dbed5 100644
+index 44fa32f8..e9b86255 100644
 --- a/bins/coordd/src/serve.rs
 +++ b/bins/coordd/src/serve.rs
 @@ -4525,7 +4525,7 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
@@ -72,7 +72,7 @@ index 44fa32f8..2c3dbed5 100644
          let role = (voter.ballot(), voter.leads());
          if self.role_said != Some(role) {
              self.role_said = Some(role);
-@@ -7728,6 +7750,20 @@ fn endpoint(
+@@ -7728,6 +7750,23 @@ fn endpoint(
      // the semantic limits the configuration states are the frontend's,
      // and are enforced where the meaning is, not at the framing.
      let mut limits = coord_transport::Limits::node();
@@ -84,6 +84,9 @@ index 44fa32f8..2c3dbed5 100644
 +    }
 +    if let Some(ms) = setting("COORDD_KEEP_ALIVE_MS") {
 +        limits.keep_alive = std::time::Duration::from_millis(ms);
++    }
++    if let Some(n) = setting("COORDD_RECOVERY_WINDOW").and_then(|n| usize::try_from(n).ok()) {
++        coord_consensus::leader::RECOVERY_WINDOW.store(n, std::sync::atomic::Ordering::Relaxed);
 +    }
 +    if let Some(n) = setting("COORDD_UNARY_STREAMS").and_then(|n| u32::try_from(n).ok()) {
 +        limits.max_bidi_streams = n;
@@ -109,6 +112,49 @@ index 0735495c..f28e9f63 100644
      /// The ballot evidence is counted under.
      pub fn ballot(&self) -> coord_types::ids::Ballot {
          self.collector.quorum().ballot()
+diff --git a/crates/coord-consensus/src/leader.rs b/crates/coord-consensus/src/leader.rs
+index 29c12117..c9bea09d 100644
+--- a/crates/coord-consensus/src/leader.rs
++++ b/crates/coord-consensus/src/leader.rs
+@@ -289,6 +289,20 @@ pub const REPROPOSE_BATCH: usize = 32;
+ /// voter at most (task-d07).
+ pub const RESEND_PER_VOTER: usize = 16;
+ 
++/// Experiment: how many re-proposals a new leader has out to a voter at a
++/// time, in place of [`REPROPOSE_BATCH`] and [`RESEND_PER_VOTER`]; 0 for
++/// those.
++pub static RECOVERY_WINDOW: core::sync::atomic::AtomicUsize =
++    core::sync::atomic::AtomicUsize::new(0);
++
++/// Experiment: [`RECOVERY_WINDOW`], or `usual`.
++fn recovery_window(usual: usize) -> usize {
++    match RECOVERY_WINDOW.load(core::sync::atomic::Ordering::Relaxed) {
++        0 => usual,
++        n => n,
++    }
++}
++
+ /// The most calls of [`Leader::resend_unvoted`] a proposal a voter has
+ /// not adopted waits between two of its re-sends to that voter.
+ ///
+@@ -1053,7 +1067,7 @@ impl Leader {
+     /// and retired, which `repropose` makes nothing of, used up a place in
+     /// the first batch (the takeover gap on #98).
+     fn repropose_counted(&mut self, proposal: Reproposal, published: &mut usize) -> Vec<Effect> {
+-        let made = self.repropose(proposal, *published < REPROPOSE_BATCH);
++        let made = self.repropose(proposal, *published < recovery_window(REPROPOSE_BATCH));
+         if !made.is_empty() {
+             *published += 1;
+         }
+@@ -3089,7 +3103,7 @@ impl Leader {
+                 proposals.contains(c) && !votes.get(c).is_some_and(|v| v.adopted_by(&voter))
+             });
+         }
+-        let mut room = RESEND_PER_VOTER.saturating_sub(window.out.len());
++        let mut room = recovery_window(RESEND_PER_VOTER).saturating_sub(window.out.len());
+         let mut chosen = Vec::new();
+         for (seqnum, p) in self.history.proposals.held_back_past(window.through) {
+             let command = &p.command;
 diff --git a/crates/coord-harness/src/run.rs b/crates/coord-harness/src/run.rs
 index 435d7587..821f6a26 100644
 --- a/crates/coord-harness/src/run.rs
