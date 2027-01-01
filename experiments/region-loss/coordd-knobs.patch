@@ -31,7 +31,7 @@ index 0637583b..e0b46067 100644
  
      /// The same, with its own patience and ceiling.
 diff --git a/bins/coordd/src/serve.rs b/bins/coordd/src/serve.rs
-index 44fa32f8..e1d78ffa 100644
+index 44fa32f8..2c3dbed5 100644
 --- a/bins/coordd/src/serve.rs
 +++ b/bins/coordd/src/serve.rs
 @@ -4525,7 +4525,7 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
@@ -43,7 +43,36 @@ index 44fa32f8..e1d78ffa 100644
                          self.report_wait = None;
                          out.absorb(voter.end_report_wait()?);
                      }
-@@ -7728,6 +7728,20 @@ fn endpoint(
+@@ -4670,6 +4670,28 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
+                 voter.node().machine().executed_through()
+             );
+         }
++        // Experiment: how far this voter is, four times a second.
++        if std::env::var_os("COORDD_STATUS").is_some() {
++            static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++            let quarter = now.get() / 250;
++            if SAID.swap(quarter, std::sync::atomic::Ordering::Relaxed) != quarter {
++                let machine = voter.node().machine();
++                let (waits, records) = machine
++                    .table_waits()
++                    .map_or((None, 0), |(w, n)| (Some(w), n));
++                eprintln!(
++                    "status ballot={} leads={} synced={} executed={} records={records} waits={waits:?} pending={} solicited={} reoffered={} full={}",
++                    voter.ballot().number,
++                    voter.leads(),
++                    machine.synchronized_at(&voter.ballot()),
++                    machine.executed_through(),
++                    self.frontend.frontend.dispatcher_mut().collector_pending(),
++                    self.frontend.counts.solicited,
++                    self.frontend.counts.reoffered,
++                    voter.node().table_full(),
++                );
++            }
++        }
+         let role = (voter.ballot(), voter.leads());
+         if self.role_said != Some(role) {
+             self.role_said = Some(role);
+@@ -7728,6 +7750,20 @@ fn endpoint(
      // the semantic limits the configuration states are the frontend's,
      // and are enforced where the meaning is, not at the framing.
      let mut limits = coord_transport::Limits::node();
@@ -64,3 +93,36 @@ index 44fa32f8..e1d78ffa 100644
      // A test build can shorten the connection age cap, so the test that
      // shows a capped connection is dialled again (task-d03) does not wait
      // the twelve hours a real one lasts. Compiled out of a release build:
+diff --git a/crates/coord-collector/src/dispatch.rs b/crates/coord-collector/src/dispatch.rs
+index 0735495c..f28e9f63 100644
+--- a/crates/coord-collector/src/dispatch.rs
++++ b/crates/coord-collector/src/dispatch.rs
+@@ -628,6 +628,11 @@ impl Dispatcher {
+         self.collector.reconfigure(quorum);
+     }
+ 
++    /// Experiment: the commands the collector holds.
++    pub fn collector_pending(&self) -> usize {
++        self.collector.pending()
++    }
++
+     /// The ballot evidence is counted under.
+     pub fn ballot(&self) -> coord_types::ids::Ballot {
+         self.collector.quorum().ballot()
+diff --git a/crates/coord-harness/src/run.rs b/crates/coord-harness/src/run.rs
+index 435d7587..821f6a26 100644
+--- a/crates/coord-harness/src/run.rs
++++ b/crates/coord-harness/src/run.rs
+@@ -383,7 +383,11 @@ pub fn start_node(
+     // daemon said things.
+     std::thread::spawn(move || {
+         for line in collected {
+-            let _ = writeln!(sink, "{line}");
++            // Experiment: when it was said.
++            let at = std::time::SystemTime::now()
++                .duration_since(std::time::UNIX_EPOCH)
++                .map_or(0, |t| t.as_millis());
++            let _ = writeln!(sink, "{at} {line}");
+         }
+     });
+ 

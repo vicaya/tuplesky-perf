@@ -1,33 +1,48 @@
 diff --git a/adapters/kine/client/client.go b/adapters/kine/client/client.go
-index b518df87..4da15130 100644
+index 5062995a..aaedf8f7 100644
 --- a/adapters/kine/client/client.go
 +++ b/adapters/kine/client/client.go
-@@ -5,6 +5,9 @@ import (
- 	"crypto/sha256"
- 	"crypto/tls"
- 	"errors"
-+	"fmt"
-+	"os"
-+	"strconv"
- 	"sync"
- 	"time"
- 
-@@ -208,6 +211,10 @@ func withDefaults(cfg Config) Config {
+@@ -207,7 +207,7 @@ func withDefaults(cfg Config) Config {
+ 		cfg.FrameTimeout = 10 * time.Second
  	}
  	if cfg.Limits.MaxStreams <= 0 {
- 		cfg.Limits.MaxStreams = 64
-+		// Experiment.
-+		if n, err := strconv.Atoi(os.Getenv("KINE_COORD_STREAMS")); err == nil && n > 0 {
-+			cfg.Limits.MaxStreams = n
-+		}
+-		cfg.Limits.MaxStreams = 64
++		cfg.Limits.MaxStreams = streamsFromEnv(64)
  	}
  	if cfg.Limits.MaxWait <= 0 {
  		cfg.Limits.MaxWait = cfg.FrameTimeout
-@@ -632,6 +639,7 @@ func (c *Client) dropLane(lane Lane, conn *quic.Conn) {
+@@ -613,6 +613,7 @@ func (c *Client) dropLane(lane Lane, conn *quic.Conn) {
  		return
  	}
  	control := c.controls[lane]
-+	fmt.Fprintf(os.Stderr, "%d connection closed: lane %x with %d requests in flight\n", time.Now().UnixMilli(), uint16(lane), len(c.sem))
++	note("connection closed: lane %x with %d requests in flight", uint16(lane), len(c.sem))
  	delete(c.conns, lane)
  	delete(c.connEpoch, lane)
  	delete(c.controls, lane)
+diff --git a/adapters/kine/client/experiment.go b/adapters/kine/client/experiment.go
+new file mode 100644
+index 00000000..39d16ab6
+--- /dev/null
++++ b/adapters/kine/client/experiment.go
+@@ -0,0 +1,21 @@
++package client
++
++import (
++	"fmt"
++	"os"
++	"strconv"
++	"time"
++)
++
++// streamsFromEnv is the experiment's: KINE_COORD_STREAMS requests in flight, or the default.
++func streamsFromEnv(def int) int {
++	if n, err := strconv.Atoi(os.Getenv("KINE_COORD_STREAMS")); err == nil && n > 0 {
++		return n
++	}
++	return def
++}
++
++// note is the experiment's: a line with the time on standard error.
++func note(format string, a ...any) {
++	fmt.Fprintf(os.Stderr, "%d %s\n", time.Now().UnixMilli(), fmt.Sprintf(format, a...))
++}

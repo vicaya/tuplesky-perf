@@ -69,23 +69,15 @@ jobs:
       max-parallel: 10 # others use this account's runners
       matrix:
         include:
-          - { name: before-1, edge: before, env: "", args: "--mode one --nodes 3000 --pods 600" }
-          - { name: main-1, edge: main, env: "", args: "--mode one --nodes 3000 --pods 600" }
-          - { name: keep-1, edge: keep, env: "", args: "--mode one --nodes 3000 --pods 600" }
-          - { name: wide-1, edge: main, env: "KINE_COORD_STREAMS=256 COORDD_UNARY_STREAMS=512", args: "--mode one --nodes 3000 --pods 600" }
-          - { name: keep-wide-1, edge: keep, env: "KINE_COORD_STREAMS=256 COORDD_UNARY_STREAMS=512", args: "--mode one --nodes 3000 --pods 600" }
-          - { name: before-2, edge: before, env: "", args: "--mode one --nodes 3000 --pods 600" }
-          - { name: main-2, edge: main, env: "", args: "--mode one --nodes 3000 --pods 600" }
-          - { name: keep-2, edge: keep, env: "", args: "--mode one --nodes 3000 --pods 600" }
-          - { name: wide-2, edge: main, env: "KINE_COORD_STREAMS=256 COORDD_UNARY_STREAMS=512", args: "--mode one --nodes 3000 --pods 600" }
-          - { name: keep-wide-2, edge: keep, env: "KINE_COORD_STREAMS=256 COORDD_UNARY_STREAMS=512", args: "--mode one --nodes 3000 --pods 600" }
-          - { name: before-3, edge: before, env: "", args: "--mode one --nodes 3000 --pods 600" }
-          - { name: main-3, edge: main, env: "", args: "--mode one --nodes 3000 --pods 600" }
-          - { name: keep-3, edge: keep, env: "", args: "--mode one --nodes 3000 --pods 600" }
-          - { name: wide-3, edge: main, env: "KINE_COORD_STREAMS=256 COORDD_UNARY_STREAMS=512", args: "--mode one --nodes 3000 --pods 600" }
-          - { name: keep-wide-3, edge: keep, env: "KINE_COORD_STREAMS=256 COORDD_UNARY_STREAMS=512", args: "--mode one --nodes 3000 --pods 600" }
-          - { name: keep-wide-fast-1, edge: keep, env: "KINE_COORD_STREAMS=256 COORDD_UNARY_STREAMS=512", args: "--mode one --nodes 3000 --pods 600 --timers 1500/300/300" }
-          - { name: keep-wide-fast-2, edge: keep, env: "KINE_COORD_STREAMS=256 COORDD_UNARY_STREAMS=512", args: "--mode one --nodes 3000 --pods 600 --timers 1500/300/300" }
+          - { name: keep-1, edge: keep, env: "COORDD_STATUS=1", args: "--mode one --nodes 3000 --pods 600 --after 100" }
+          - { name: keep-wide-1, edge: keep, env: "COORDD_STATUS=1 KINE_COORD_STREAMS=256 COORDD_UNARY_STREAMS=512", args: "--mode one --nodes 3000 --pods 600 --after 100" }
+          - { name: keep-fast-1, edge: keep, env: "COORDD_STATUS=1", args: "--mode one --nodes 3000 --pods 600 --after 100 --timers 1500/300/300" }
+          - { name: keep-wide-fast-1, edge: keep, env: "COORDD_STATUS=1 KINE_COORD_STREAMS=256 COORDD_UNARY_STREAMS=512", args: "--mode one --nodes 3000 --pods 600 --after 100 --timers 1500/300/300" }
+          - { name: keep-2, edge: keep, env: "COORDD_STATUS=1", args: "--mode one --nodes 3000 --pods 600 --after 100" }
+          - { name: keep-wide-2, edge: keep, env: "COORDD_STATUS=1 KINE_COORD_STREAMS=256 COORDD_UNARY_STREAMS=512", args: "--mode one --nodes 3000 --pods 600 --after 100" }
+          - { name: keep-fast-2, edge: keep, env: "COORDD_STATUS=1", args: "--mode one --nodes 3000 --pods 600 --after 100 --timers 1500/300/300" }
+          - { name: keep-wide-fast-2, edge: keep, env: "COORDD_STATUS=1 KINE_COORD_STREAMS=256 COORDD_UNARY_STREAMS=512", args: "--mode one --nodes 3000 --pods 600 --after 100 --timers 1500/300/300" }
+          - { name: main-1, edge: main, env: "COORDD_STATUS=1", args: "--mode one --nodes 3000 --pods 600 --after 100" }
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
