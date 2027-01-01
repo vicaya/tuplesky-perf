@@ -28,10 +28,49 @@ election relies on.
 
 `--bin` holds coordd, coord-harness, kine-coord, k3s, kwok, kubectl, kube-controller-manager,
 kube-scheduler, etcd, etcdctl and `tool` (`.github/workflows/region-loss.yml` gets them).
-`coordd.patch` is for the experiment only: it lets `--timers` set how soon a voter notices a
-dead leader, and it lets a frame that is refused beyond its client's window still retire what it
-acknowledges. Without the second, an edge that took more than 1,088 sequences while the domain
-had no leader was refused for good (`lockout.sh` shows it in half a minute).
+The patches are for the experiment only. Each of `coordd-knobs.patch` and `edge-knobs.patch` adds
+settings from the environment (`--timers` among them) and lines in the logs, and changes nothing
+where they aren't set. `edge-keep.patch` is an edge in which a request without an answer leaves
+the connection to the others.
+
+Until run 53110888119 the voters were built with `coordd.patch`, which also let a request that is
+refused beyond its client's window still retire what it acknowledges. So those runs (but for the
+first, 53099108043) say nothing about the voters as they are. Without that change, an edge that
+took more than 1,088 sequences while the domain had no leader was refused for good (`lockout.sh`
+shows it in half a minute); tuplesky/tuplesky#540 fixed the edge.
+
+## Where the time goes when the leader's region is lost
+
+`--mode one`, 3,000 nodes renewing every 10 s, 60 object writes a second; the leader is in
+region a. Seconds after the loss, one figure for each run (runs 53189233579, 53191709693 and
+53193251507; `settle.py`). A region is back once 95% of the renewals due are answered within 1 s.
+
+| | region b back | region c back |
+|---|---|---|
+| `main` (2ec3a860) | 11, 11, 12, 11 | 21, 20, 21, 21 |
+| an abandoned request leaves the connection alone (`edge-keep.patch`) | 11, 11, 11, 10, 12 | 22, 20, 22, 21, 63 |
+| 256 requests in flight at the edge, 512 at the voters | 15, 13, 12 | 17, 16, 14 |
+| and 128 commands in flight to a voter in a takeover | 11, 10 | 12, 10 |
+| `main` with `--timers 1500/300/300` | 8, 7, 9 | 5, 4, 5 |
+| all but the first patch, with those timers | 4, 4, 4 | 4, 4, 4 |
+
+What happens, with the default timers and then the short ones:
+
+| | default | short |
+|---|---|---|
+| the voters notice that the leader is gone (idle timeout), and one campaigns | 6.0 | 1.9 |
+| it leads | 6.7 to 7.0 | 2.5 to 2.7 |
+| what was in flight has executed | 8.2 to 8.9 | 3.2 to 3.8 |
+| region c has worked off its queue | 20 to 21 | 4 to 5 |
+
+- **The queue.** All that an edge can't send waits: 100 renewals a second. From region c a write
+  takes about 0.3 s, and an edge sends 64 at a time. It answers about 160 a second there while
+  100 more come in.
+- **The takeover.** A new leader has 16 re-proposals out to a voter at a time
+  (`RESEND_PER_VOTER`), 114 a second over 140 ms. So with more in flight it takes longer: 1.5 to
+  1.9 s for about 130 commands, 4.6 s for 520, and 1.9 to 2.4 s for 520 with 128 at a time.
+- **The short timers** led to no campaign and no lost link in two runs with more load than the
+  setup carries and no fault. Packet loss was not tried.
 
 Simulated: the nodes, the pods and the distance. One machine runs everything, so CPU figures
 compare modes with each other and are not a capacity.
