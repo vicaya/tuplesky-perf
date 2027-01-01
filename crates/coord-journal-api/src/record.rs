@@ -638,7 +638,7 @@ fn encode_body(body: &RecordBody) -> Result<Vec<u8>, RecordError> {
 }
 
 #[derive(Clone, Copy)]
-enum Lean { Full, Once, Refer, None }
+enum Lean { Full, Once, Refer, Facts, None }
 
 fn lean() -> Lean {
     static LEAN: std::sync::OnceLock<Lean> = std::sync::OnceLock::new();
@@ -646,6 +646,7 @@ fn lean() -> Lean {
         let exe = std::env::current_exe().map(|p| std::string::ToString::to_string(&p.display())).unwrap_or_default();
         if exe.contains("lean-once") { Lean::Once }
         else if exe.contains("lean-refer") { Lean::Refer }
+        else if exe.contains("lean-facts") { Lean::Facts }
         else if exe.contains("lean-none") { Lean::None }
         else { Lean::Full }
     })
@@ -708,7 +709,25 @@ impl JournalRecordV1 {
                     std::eprintln!("THROWAWAY rows {sizes:?}");
                 }
                 let mut kept = matches!(lean, Lean::Refer);
-                let updates = if matches!(lean, Lean::None) { Vec::new() } else {
+                let updates = if matches!(lean, Lean::None) { Vec::new() } else if matches!(lean, Lean::Facts) {
+                    // About what the facts of one write take: a check over
+                    // the rows, and 48 bytes for its revisions, version,
+                    // response and retirement.
+                    let mut check = 0xcbf2_9ce4_8422_2325u64;
+                    for u in updates.iter() {
+                        for bytes in [Some(&u.key), u.value.as_ref()].into_iter().flatten() {
+                            for c in bytes.chunks(8) {
+                                let mut w = [0u8; 8];
+                                w[..c.len()].copy_from_slice(c);
+                                check = (check ^ u64::from_le_bytes(w)).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29);
+                            }
+                        }
+                    }
+                    let mut facts = Vec::with_capacity(56);
+                    facts.extend_from_slice(&check.to_le_bytes());
+                    facts.extend_from_slice(&[7u8; 48]);
+                    alloc::vec![StoreUpdate { collection: updates.first().map_or(coord_core::CollectionId(1), |u| u.collection), key: facts, value: None }]
+                } else {
                     updates.iter().map(|u| {
                         let value = u.value.as_ref().map(|v| {
                             let mut rest = &v[..];
