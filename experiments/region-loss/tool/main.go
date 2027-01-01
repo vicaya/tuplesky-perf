@@ -6,6 +6,7 @@
 //	watch  records when nodes and pods change state, by region
 //	site   runs a command only while this site holds the replicated site lease
 //	proxy  forwards to the first API server that is ready
+//	burst  writes to an etcd endpoint at a rate and counts the answers by kind
 package main
 
 import (
@@ -34,6 +35,7 @@ import (
 	"time"
 
 	clientv3 "go.etcd.io/etcd/client/v3"
+	"go.uber.org/zap"
 )
 
 func die(a ...any) { fmt.Fprintln(os.Stderr, a...); os.Exit(1) }
@@ -324,11 +326,20 @@ func watch(args []string) {
 			DeletionTimestamp     *string
 			Labels                map[string]string
 		}
-		Spec   struct{ NodeName string }
+		Spec struct {
+			NodeName string
+			Taints   []any
+		}
 		Status struct {
 			Phase      string
 			Conditions []struct{ Type, Status string }
 		}
+	}
+	open := func(m meta) string { // where pods may go
+		if len(m.Spec.Taints) > 0 {
+			return ""
+		}
+		return "open-" + m.Metadata.Labels["site"]
 	}
 	kinds := map[string]func(m meta) string{
 		"nodes": func(m meta) string {
@@ -366,6 +377,9 @@ func watch(args []string) {
 				for _, m := range list.Items {
 					seen[kind+m.Metadata.Name] = true
 					set(kind+m.Metadata.Name, class(m))
+					if kind == "nodes" {
+						set("open"+m.Metadata.Name, open(m))
+					}
 				}
 				mu.Lock()
 				gone := []string{}
@@ -396,6 +410,9 @@ func watch(args []string) {
 						set(kind+e.Object.Metadata.Name, "")
 					case "ADDED", "MODIFIED":
 						set(kind+e.Object.Metadata.Name, class(e.Object))
+						if kind == "nodes" {
+							set("open"+e.Object.Metadata.Name, open(e.Object))
+						}
 					}
 				}
 				resp.Body.Close()
@@ -417,27 +434,21 @@ func watch(args []string) {
 //
 //   - The holder renews every `renew`. A renewal counts from when it was sent. Without one for
 //     `hold`, it kills the command at once.
-//   - Another site takes the lease only after it has seen the same value for `ttl` > `hold`.
+//   - Another site takes the lease only when its last renewal was sent more than `ttl` > `hold`
+//     ago. It knows by when that was without a common clock: a renewal says how long its sender
+//     had run, and one that the sender wrote d later than another that was seen at t was sent by
+//     t+d. A site that counted from when it saw the last one would start again at the renewal
+//     that the store shows only once it has recovered.
 func site(args []string) {
 	f := flag.NewFlagSet("site", flag.ExitOnError)
 	ep, id, key := f.String("etcd", "https://127.0.0.1:2379", ""), f.String("id", "a", ""), f.String("key", "/site/active", "")
 	ca, cert, ck := f.String("ca", "", ""), f.String("cert", "", ""), f.String("cert-key", "", "")
 	tell := f.String("tell", "", "an address that answers 200 while this site is the active one")
+	first := f.String("first", "", "a shell command to run when the site becomes the active one")
 	renew, hold, ttl := f.Duration("renew", time.Second, ""), f.Duration("hold", 4*time.Second, ""), f.Duration("ttl", 5*time.Second, "")
 	must(f.Parse(args))
 	runtime.LockOSThread() // the child dies with the thread that started it
-	var conf *tls.Config
-	if *ca != "" {
-		pair, err := tls.LoadX509KeyPair(*cert, *ck)
-		must(err)
-		pem, err := os.ReadFile(*ca)
-		must(err)
-		pool := x509.NewCertPool()
-		pool.AppendCertsFromPEM(pem)
-		conf = &tls.Config{Certificates: []tls.Certificate{pair}, RootCAs: pool}
-	}
-	c, err := clientv3.New(clientv3.Config{Endpoints: []string{*ep}, TLS: conf, DialTimeout: 5 * time.Second})
-	must(err)
+	c := dial(*ep, *ca, *cert, *ck)
 	say := func(a ...any) { fmt.Printf("%.3f site %s: %s\n", at(), *id, strings.TrimSpace(fmt.Sprintln(a...))) }
 	term := make(chan os.Signal, 1)
 	signal.Notify(term, syscall.SIGTERM, syscall.SIGINT)
@@ -473,27 +484,34 @@ func site(args []string) {
 			})))
 		}()
 	}
-	var seen string
-	var seenAt time.Time
+	var sender string
+	var seenAt time.Time // the last renewal was sent by then
+	var origin time.Time // and its sender had started by then
+	began := time.Now()
 	tick := time.NewTicker(*renew)
-	for n := 0; ; n++ {
+	for {
 		sent := time.Now()
 		ctx, cancel := context.WithTimeout(context.Background(), *hold/2)
 		got, err := c.Get(ctx, *key)
 		if err == nil {
-			mine, rev, now := false, int64(0), ""
+			mine, rev := false, int64(0)
 			if len(got.Kvs) > 0 {
 				kv := got.Kvs[0]
-				rev, now = kv.ModRevision, fmt.Sprint(kv.ModRevision)
-				mine = strings.HasPrefix(string(kv.Value), *id+" ")
-			}
-			// From when the read returned: the renewal it shows was sent before that, so the
-			// holder's `hold`, counted from its sending, ends before `ttl` does here.
-			if now != seen {
-				seen, seenAt = now, time.Now()
+				rev = kv.ModRevision
+				who, ran := "", int64(0) // "a 18f2c7 52000": site, when it started (a name), ms since
+				if at := strings.LastIndexByte(string(kv.Value), ' '); at > 0 {
+					who = string(kv.Value[:at])
+					_, err := fmt.Sscan(string(kv.Value[at:]), &ran)
+					must(err)
+				}
+				mine = strings.HasPrefix(who, *id+" ")
+				if start := time.Now().Add(-time.Duration(ran) * time.Millisecond); who != sender || start.Before(origin) {
+					sender, origin = who, start
+				}
+				seenAt = origin.Add(time.Duration(ran) * time.Millisecond)
 			}
 			if mine || rev == 0 || time.Since(seenAt) > *ttl {
-				value := fmt.Sprintf("%s %d-%d", *id, os.Getpid(), n)
+				value := fmt.Sprintf("%s %x %d", *id, began.UnixNano(), sent.Sub(began).Milliseconds()+1)
 				txn := c.Txn(ctx).If(clientv3.Compare(clientv3.ModRevision(*key), "=", rev)).Then(clientv3.OpPut(*key, value))
 				if rev != 0 {
 					txn = txn.Else(clientv3.OpGet(*key)) // the shape of an API server's update
@@ -505,6 +523,10 @@ func site(args []string) {
 					mu.Lock()
 					validUntil = sent.Add(*hold)
 					if child == nil && time.Now().Before(validUntil) {
+						if *first != "" {
+							out, err := exec.Command("sh", "-c", *first).CombinedOutput()
+							say("first:", string(out), err)
+						}
 						child = exec.Command(f.Arg(0), f.Args()[1:]...)
 						child.Stdout, child.Stderr = os.Stderr, os.Stderr
 						child.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pdeathsig: syscall.SIGKILL}
@@ -602,9 +624,58 @@ func proxy(args []string) {
 	}
 }
 
+// dial connects to an etcd endpoint, with a client certificate if one is given.
+func dial(ep, ca, cert, key string) *clientv3.Client {
+	var conf *tls.Config
+	if ca != "" {
+		pair, err := tls.LoadX509KeyPair(cert, key)
+		must(err)
+		pem, err := os.ReadFile(ca)
+		must(err)
+		pool := x509.NewCertPool()
+		pool.AppendCertsFromPEM(pem)
+		conf = &tls.Config{Certificates: []tls.Certificate{pair}, RootCAs: pool}
+	}
+	c, err := clientv3.New(clientv3.Config{Endpoints: []string{ep}, TLS: conf, DialTimeout: 5 * time.Second, Logger: zap.NewNop()})
+	must(err)
+	return c
+}
+
+// burst creates a key for each write, as an API server would, and gives up on one after `timeout`.
+func burst(args []string) {
+	f := flag.NewFlagSet("burst", flag.ExitOnError)
+	ep, ca, cert, ck := f.String("etcd", "", ""), f.String("ca", "", ""), f.String("cert", "", ""), f.String("cert-key", "", "")
+	n, rate, timeout := f.Int("n", 100, ""), f.Float64("rate", 300, "writes a second"), f.Duration("timeout", 2*time.Second, "")
+	must(f.Parse(args))
+	c := dial(*ep, *ca, *cert, *ck)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	kinds, run := map[string]int{}, time.Now().UnixNano()
+	for i := 0; i < *n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), *timeout)
+			defer cancel()
+			key := fmt.Sprintf("/registry/burst/%d-%d", run, i)
+			_, err := c.Txn(ctx).If(clientv3.Compare(clientv3.ModRevision(key), "=", 0)).Then(clientv3.OpPut(key, "v")).Else(clientv3.OpGet(key)).Commit()
+			mu.Lock()
+			defer mu.Unlock()
+			if kinds[fmt.Sprint(err)]++; err == nil {
+				return
+			}
+		}()
+		time.Sleep(time.Duration(float64(time.Second) / *rate))
+	}
+	wg.Wait()
+	for k, v := range kinds {
+		fmt.Printf("%6d %s\n", v, strings.Replace(k, "<nil>", "ok", 1))
+	}
+}
+
 func main() {
 	if len(os.Args) < 2 {
-		die("usage: tool nodes|beat|probe|watch|site|proxy ...")
+		die("usage: tool nodes|beat|probe|watch|site|proxy|burst ...")
 	}
-	map[string]func([]string){"nodes": nodes, "beat": beat, "probe": probe, "watch": watch, "site": site, "proxy": proxy}[os.Args[1]](os.Args[2:])
+	map[string]func([]string){"nodes": nodes, "beat": beat, "probe": probe, "watch": watch, "site": site, "proxy": proxy, "burst": burst}[os.Args[1]](os.Args[2:])
 }

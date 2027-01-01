@@ -25,13 +25,15 @@ P.add_argument("--tun", action="store_true", help="delay packets in a process of
 P.add_argument("--nodes", type=int, default=300, help="simulated nodes in all")
 P.add_argument("--pods", type=int, default=150)
 P.add_argument("--steady", type=float, default=40, help="seconds measured before the fault")
-P.add_argument("--after", type=float, default=100, help="seconds measured after it")
+P.add_argument("--after", type=float, default=150, help="seconds measured after it")
 P.add_argument("--fault", default="kill", choices=["kill", "cut", "none"], help="kill region A, or cut it off and leave it running")
 P.add_argument("--grace", type=int, default=20, help="node-monitor-grace-period; Kubernetes' default is 50")
 P.add_argument("--tolerate", type=int, default=5, help="how long a pod stays on an unreachable node; the default is 300")
 P.add_argument("--evict", type=float, default=1000, help="nodes a second a zone may be drained at; the default is 0.1")
 P.add_argument("--beat", type=float, default=10, help="how often a node renews its lease; the default is Kubernetes'")
 P.add_argument("--elect", default="15/10/2", help="the controllers' lease, renew deadline and retry; Kubernetes' defaults")
+P.add_argument("--qps", type=int, default=1000, help="API calls a second that the controllers may make; Kubernetes' default is 20")
+P.add_argument("--lead", action="store_true", help="local: a site that takes over asks its voter to lead the store")
 P.add_argument("--coordd", default="coordd")
 P.add_argument("--timers", default="", help="idle/keep-alive/patience of our voters in ms; needs the experiment's coordd")
 P.add_argument("--hold", type=float, default=10, help="local: how long a site may run without renewing the site lease")
@@ -168,12 +170,19 @@ class Etcd:
     def ready(s, tls):
         for i in range(3):
             until(f"{s.name} etcd {SITE[i]}", 60, lambda: "is healthy" in sh(f"ip netns exec wan{i} {BIN}/etcdctl --endpoints http://127.0.0.1:{s.port} endpoint health", False))
+        if not s.alone: # the region that will be lost leads, as it does in our stores
+            ctl = lambda i, what: sh(f"ip netns exec wan{i} {BIN}/etcdctl --endpoints http://127.0.0.1:{s.port} {what}", False)
+            state = lambda: json.loads(re.search(r"^\[.*\]$", ctl(0, "endpoint status -w json"), re.M)[0])[0]["Status"]
+            me = state()["header"]["member_id"]
+            until(f"{s.name} etcd led by a", 60, lambda: state()["leader"] == me or [ctl(i, f"move-leader {me:x}") for i in range(3)] and False)
     def url(s):
         return f"http://127.0.0.1:{s.port}"
     def tls(s):
         return None
 
 LOCAL = A.mode in ("local", "cold")
+
+QPS = [f"--kube-api-qps={A.qps}", f"--kube-api-burst={round(1.5 * A.qps)}"]
 
 def controllers(i):
     """k3s's own flags for the two, so that they can run apart from its API server."""
@@ -182,8 +191,8 @@ def controllers(i):
     sign = [f"--cluster-signing-{k}-{f}-file={d}/tls/{ca}-ca.{'nochain.crt' if f == 'cert' else 'key'}" for k, ca in (("kube-apiserver-client", "client"), ("kubelet-client", "client"), ("kubelet-serving", "server"), ("legacy-unknown", "server")) for f in ("cert", "key")]
     manager = [f"{BIN}/kube-controller-manager", *kube("controller", "kubeconfig"), *sign, "--allocate-node-cidrs=false", "--service-cluster-ip-range=10.43.0.0/16",
         f"--root-ca-file={d}/tls/server-ca.crt", f"--service-account-private-key-file={d}/tls/service.current.key", "--use-service-account-credentials=true",
-        f"--node-monitor-grace-period={A.grace}s", f"--node-eviction-rate={A.evict}", f"--secondary-node-eviction-rate={A.evict}", "--node-monitor-period=2s"]
-    return ["sh", "-c", " ".join(manager) + " & " + " ".join([f"{BIN}/kube-scheduler", *kube("scheduler", "kubeconfig")]) + " & wait"]
+        f"--node-monitor-grace-period={A.grace}s", f"--node-eviction-rate={A.evict}", f"--secondary-node-eviction-rate={A.evict}", "--node-monitor-period=2s", *QPS]
+    return ["sh", "-c", " ".join(manager) + " & " + " ".join([f"{BIN}/kube-scheduler", *kube("scheduler", "kubeconfig"), *QPS]) + " & wait"]
 
 def k3s(i, main, soft):
     cm, api = "--kube-controller-manager-arg=", "--kube-apiserver-arg="
@@ -192,6 +201,7 @@ def k3s(i, main, soft):
          "--flannel-backend", "none", "--disable-network-policy", "--disable-kube-proxy", "--disable-cloud-controller", "--disable-helm-controller", "--egress-selector-mode", "disabled",
          "--disable", "traefik,servicelb,metrics-server,local-storage,coredns",
          cm + f"node-monitor-grace-period={A.grace}s", cm + f"node-eviction-rate={A.evict}", cm + f"secondary-node-eviction-rate={A.evict}", cm + "node-monitor-period=2s", cm + "allocate-node-cidrs=false", # KWOK numbers the pods
+         *(w + q[2:] for w in (cm, "--kube-scheduler-arg=") for q in QPS),
          api + f"default-unreachable-toleration-seconds={A.tolerate}", api + f"default-not-ready-toleration-seconds={A.tolerate}"]
     if A.mode == "local":
         a += ["--disable-controller-manager", "--disable-scheduler"]
@@ -204,6 +214,10 @@ def k3s(i, main, soft):
     if soft:
         a.append(api + f"etcd-servers-overrides=coordination.k8s.io/leases#{soft.url()},/events#{soft.url()}")
     return a
+
+def lead(i):
+    """What makes the region's voter campaign: SIGUSR1 (bins/coordd/src/election.rs)."""
+    return ["--first", f"for p in $(ip netns pids wan{i}); do [ \"$(readlink /proc/$p/exe)\" = {BIN}/{A.coordd} ] && kill -USR1 $p; done; true"] if A.lead else []
 
 def start_k3s(objects, soft):
     for some in [0], [1, 2]: # the first writes what the others then find
@@ -283,7 +297,7 @@ def main():
         if warm:
             start_k3s(objects, soft)
         for i in range(3):
-            spawn(i, [f"{BIN}/tool", "site", "--etcd", objects.url(), "--id", SITE[i], "--hold", f"{A.hold}s", "--ttl", f"{A.hold + 1}s", "--tell", "0.0.0.0:9444", *ca, "--",
+            spawn(i, [f"{BIN}/tool", "site", "--etcd", objects.url(), "--id", SITE[i], "--hold", f"{A.hold}s", "--ttl", f"{A.hold + 1}s", "--tell", "0.0.0.0:9444", *lead(i), *ca, "--",
                 *(controllers(i) if warm else k3s(i, objects, soft))], "site")
             if i == 0:
                 until("site a", 150, lambda: ready(0) and " holds the site lease" in open(f"{OUT}/site-a.log").read())
@@ -314,6 +328,7 @@ def main():
                 c[r[1]] = int(r[2])
         return c
     until("nodes ready", 180, lambda: sum(v for k, v in counts().items() if k.startswith("nodes")) == A.nodes // 3 * 3)
+    until("nodes open to pods", 300, lambda: sum(v for k, v in counts().items() if k.startswith("open")) == A.nodes // 3 * 3)
     json.dump({"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": "web"}, "spec": {"replicas": A.pods, "selector": {"matchLabels": {"app": "web"}},
         "template": {"metadata": {"labels": {"app": "web"}}, "spec": {"containers": [{"name": "c", "image": "fake"}], "automountServiceAccountToken": False,
             "topologySpreadConstraints": [{"maxSkew": 1, "topologyKey": "topology.kubernetes.io/zone", "whenUnsatisfiable": "ScheduleAnyway", "labelSelector": {"matchLabels": {"app": "web"}}}]}}}}, open(f"{OUT}/web.json", "w"))
@@ -329,7 +344,7 @@ def main():
     u1, o1 = usage(), store_ops(active)
     t1 = u1["t"] - 1 # not the writes that the fault catches
     span = u1["t"] - u0["t"]
-    res = dict(mode=A.mode, store=A.store, rtt=A.rtt, nodes=A.nodes, pods=A.pods, fault=A.fault, grace=A.grace, tolerate=A.tolerate, evict=A.evict, beat=A.beat, hold=A.hold, elect=A.elect, timers=A.timers)
+    res = dict(mode=A.mode, store=A.store, rtt=A.rtt, nodes=A.nodes, pods=A.pods, fault=A.fault, grace=A.grace, tolerate=A.tolerate, evict=A.evict, beat=A.beat, hold=A.hold, elect=A.elect, timers=A.timers, qps=A.qps, lead=A.lead)
     res["writes_per_s"] = {k: round((v - o0[k]) / span, 1) for k, v in o1.most_common() if (v - o0[k]) / span >= 0.05}
     res["cpu_cores"] = {k: round((u1["cpu"][k] - u0["cpu"][k]) / span, 3) for k in u1["cpu"]}
     res["disk_KBps"] = {k: round((u1["disk"][k] - u0["disk"][k]) / span / 1e3, 1) for k in u1["disk"] if u1["disk"][k] - u0["disk"][k] > 1000}

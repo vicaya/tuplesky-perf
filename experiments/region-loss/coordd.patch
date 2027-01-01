@@ -1,0 +1,135 @@
+diff --git a/bins/coordd/src/election.rs b/bins/coordd/src/election.rs
+index 016ad19f..9d6bd0df 100644
+--- a/bins/coordd/src/election.rs
++++ b/bins/coordd/src/election.rs
+@@ -40,6 +40,19 @@ use coord_types::ids::{Ballot, ReplicaId};
+ /// before jitter.
+ pub const PATIENCE: Duration = Duration::from_secs(1);
+ 
++/// Experiment: a wait in milliseconds from the environment.
++pub fn from_env(name: &str, default: Duration) -> Duration {
++    std::env::var(name)
++        .ok()
++        .and_then(|v| v.parse().ok())
++        .map_or(default, Duration::from_millis)
++}
++
++/// Experiment: [`PATIENCE`], or `COORDD_PATIENCE_MS`.
++pub fn patience() -> Duration {
++    from_env("COORDD_PATIENCE_MS", PATIENCE)
++}
++
+ /// The longest wait between campaigns that did not produce a leader.
+ pub const CEILING: Duration = Duration::from_secs(16);
+ 
+@@ -81,8 +94,8 @@ pub struct Election {
+ impl Election {
+     /// A schedule for the voter with this salt, which has a leader until
+     /// first observed otherwise.
+-    pub const fn new(salt: u64) -> Self {
+-        Self::with_bounds(salt, PATIENCE, CEILING)
++    pub fn new(salt: u64) -> Self {
++        Self::with_bounds(salt, patience(), CEILING)
+     }
+ 
+     /// The same, with its own patience and ceiling.
+diff --git a/bins/coordd/src/serve.rs b/bins/coordd/src/serve.rs
+index 88704248..6d64d2ab 100644
+--- a/bins/coordd/src/serve.rs
++++ b/bins/coordd/src/serve.rs
+@@ -4356,7 +4356,7 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
+             // is still refused. Woken on the asks' interval.
+             match (voter.node().machine().report_wait(), self.report_wait) {
+                 (Some((ballot, _)), Some((waiting, since))) if waiting == ballot => {
+-                    if now.duration_since(since) >= crate::election::PATIENCE {
++                    if now.duration_since(since) >= crate::election::patience() {
+                         self.report_wait = None;
+                         out.absorb(voter.end_report_wait()?);
+                     }
+@@ -7593,6 +7593,9 @@ fn endpoint(
+     // the semantic limits the configuration states are the frontend's,
+     // and are enforced where the meaning is, not at the framing.
+     let mut limits = coord_transport::Limits::node();
++    // Experiment: how soon a dead peer is noticed.
++    limits.idle_timeout = crate::election::from_env("COORDD_IDLE_MS", limits.idle_timeout);
++    limits.keep_alive = crate::election::from_env("COORDD_KEEP_ALIVE_MS", limits.keep_alive);
+     // A test build can shorten the connection age cap, so the test that
+     // shows a capped connection is dialled again (task-d03) does not wait
+     // the twelve hours a real one lasts. Compiled out of a release build:
+diff --git a/crates/coord-storage/src/apply.rs b/crates/coord-storage/src/apply.rs
+index 0ac91d85..047cf6b5 100644
+--- a/crates/coord-storage/src/apply.rs
++++ b/crates/coord-storage/src/apply.rs
+@@ -990,10 +990,22 @@ impl<P: Persistence> Applier<P> {
+         namespace: NamespaceId,
+         plan: &coord_state::ApplyPlan,
+         binding: Option<&RetryBinding>,
+-        refused: Option<&CommandId>,
++        refused: Option<(&CommandId, Option<&RetryBinding>)>,
+     ) -> Result<Landed, ApplyError> {
+         let (mut batch, kind, pending) = prepare(barrier, namespace, plan, binding)?;
+-        if let Some(command) = refused {
++        if let Some((command, beyond)) = refused {
++            // Experiment: a frame refused beyond its client's window still
++            // retires what it acknowledges. Nothing else can move the floor
++            // of a client whose sequence ran further than a window and one
++            // retirement ahead while nothing executed (no leader, say), so
++            // every later frame of it would be refused too. Changes what a
++            // command does, so a running domain would have to activate it.
++            if let Some(b) = beyond
++                && let Some(retires) = b.retires
++            {
++                let rows = crate::retry::retirement_updates(&b.retry_key, retires)?;
++                batch.updates.extend(rows);
++            }
+             batch.updates.push(crate::retry::executed_update(
+                 command,
+                 plan.position,
+@@ -1426,7 +1438,7 @@ impl<P: Persistence> Applier<P> {
+             drop(gated);
+             let barrier = self.alloc.allocate();
+             match self
+-                .land(barrier, UNUSED, &planned, None, Some(&command))?
++                .land(barrier, UNUSED, &planned, None, Some((&command, None)))?
+                 .refusal_fits()?
+             {
+                 ApplyOutcome::Applied(_) => {
+@@ -1471,7 +1483,7 @@ impl<P: Persistence> Applier<P> {
+             drop(gated);
+             let barrier = self.alloc.allocate();
+             match self
+-                .land(barrier, namespace, &planned, None, Some(&command))?
++                .land(barrier, namespace, &planned, None, Some((&command, None)))?
+                 .refusal_fits()?
+             {
+                 ApplyOutcome::Applied(_) => {
+@@ -1617,6 +1629,7 @@ impl<P: Persistence> Applier<P> {
+                 // stands and a retired request is not resurrected.
+                 other => {
+                     let reason = Self::admission_rejection_of(&other);
++                    let beyond = matches!(other, Admission::OutOfWindow { .. });
+                     let planned = rejection_plan_at(
+                         self.store.application_base(),
+                         crate::codecs::read_kv_revision(gated.view())?,
+@@ -1631,7 +1644,7 @@ impl<P: Persistence> Applier<P> {
+                             namespace,
+                             &planned,
+                             None,
+-                            Some(&binding.command_id),
++                            Some((&binding.command_id, beyond.then_some(binding))),
+                         )?
+                         .refusal_fits()?
+                     {
+diff --git a/crates/coord-storage/src/retry.rs b/crates/coord-storage/src/retry.rs
+index 5dc84d85..af9031df 100644
+--- a/crates/coord-storage/src/retry.rs
++++ b/crates/coord-storage/src/retry.rs
+@@ -473,7 +473,7 @@ pub fn binding_updates(
+ /// in which case removing it is a no-op in every engine. Reading first
+ /// to find out would cost a lookup per sequence to decide something the
+ /// write settles.
+-fn retirement_updates(
++pub(crate) fn retirement_updates(
+     key: &RetryKey,
+     retires: Retirement,
+ ) -> Result<Vec<StoreUpdate>, EngineError> {

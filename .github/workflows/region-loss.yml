@@ -31,7 +31,7 @@ jobs:
         run: |
           mkdir bin
           git clone -q --filter=blob:none https://github.com/tuplesky/tuplesky ../src && git -C ../src checkout -q "$SOURCE"
-          (cd ../src && git apply "$GITHUB_WORKSPACE/experiments/region-loss/failover-timers.patch" &&
+          (cd ../src && git apply "$GITHUB_WORKSPACE/experiments/region-loss/coordd.patch" &&
             cargo build --locked --release -p coordd -p coord-harness &&
             cd adapters/kine && go build -o "$GITHUB_WORKSPACE/bin/kine-coord" ./cmd/kine-coord)
           cp ../src/target/release/{coordd,coord-harness} bin/
@@ -66,21 +66,26 @@ jobs:
           - { name: kill-tuplesky-one-1, args: "--store tuplesky --mode one --nodes 3000 --pods 600" }
           - { name: kill-tuplesky-split-1, args: "--store tuplesky --mode split --nodes 3000 --pods 600" }
           - { name: kill-tuplesky-local-1, args: "--store tuplesky --mode local --nodes 3000 --pods 600" }
-          - { name: kill-tuplesky-cold-1, args: "--store tuplesky --mode cold --nodes 3000 --pods 600" }
-          - { name: fast-split-1, args: "--mode split --nodes 3000 --pods 600 --timers 1500/300/300" }
-          - { name: fast-local-1, args: "--mode local --nodes 3000 --pods 600 --timers 1500/300/300 --hold 3" }
+          - { name: fast-split-1, args: "--mode split --nodes 3000 --pods 600 --coordd coordd --timers 1500/300/300" }
+          - { name: fast-local-1, args: "--mode local --hold 3 --nodes 3000 --pods 600 --coordd coordd --timers 1500/300/300" }
+          - { name: fast-lead-1, args: "--mode local --lead --hold 3 --nodes 3000 --pods 600 --coordd coordd --timers 1500/300/300" }
           - { name: kill-etcd-one-2, args: "--store etcd --mode one --nodes 3000 --pods 600" }
           - { name: kill-etcd-split-2, args: "--store etcd --mode split --nodes 3000 --pods 600" }
           - { name: kill-tuplesky-one-2, args: "--store tuplesky --mode one --nodes 3000 --pods 600" }
           - { name: kill-tuplesky-split-2, args: "--store tuplesky --mode split --nodes 3000 --pods 600" }
           - { name: kill-tuplesky-local-2, args: "--store tuplesky --mode local --nodes 3000 --pods 600" }
-          - { name: kill-tuplesky-cold-2, args: "--store tuplesky --mode cold --nodes 3000 --pods 600" }
-          - { name: fast-split-2, args: "--mode split --nodes 3000 --pods 600 --timers 1500/300/300" }
-          - { name: fast-local-2, args: "--mode local --nodes 3000 --pods 600 --timers 1500/300/300 --hold 3" }
-          - { name: cut-split, args: "--mode split --nodes 3000 --pods 600 --fault cut" }
-          - { name: cut-local, args: "--mode local --nodes 3000 --pods 600 --fault cut" }
-          - { name: defaults-split, args: "--mode split --nodes 3000 --pods 1500 --grace 50 --tolerate 300 --evict 0.1 --after 600" }
-          - { name: slow-evict-split, args: "--mode split --nodes 3000 --pods 1500 --evict 0.1 --after 300" }
+          - { name: fast-split-2, args: "--mode split --nodes 3000 --pods 600 --coordd coordd --timers 1500/300/300" }
+          - { name: fast-local-2, args: "--mode local --hold 3 --nodes 3000 --pods 600 --coordd coordd --timers 1500/300/300" }
+          - { name: fast-lead-2, args: "--mode local --lead --hold 3 --nodes 3000 --pods 600 --coordd coordd --timers 1500/300/300" }
+          - { name: kill-tuplesky-cold, args: "--mode cold --nodes 3000 --pods 600" }
+          - { name: cut-split, args: "--mode split --fault cut --nodes 3000 --pods 600" }
+          - { name: cut-lead, args: "--mode local --lead --hold 3 --fault cut --nodes 3000 --pods 600 --coordd coordd --timers 1500/300/300" }
+          - { name: qps20-split, args: "--mode split --qps 20 --after 400 --nodes 3000 --pods 600" }
+          - { name: evict0.1-split, args: "--mode split --evict 0.1 --after 400 --nodes 3000 --pods 600" }
+          - { name: beat3-etcd-one, args: "--store etcd --mode one --beat 3 --fault none --nodes 3000 --pods 600" }
+          - { name: beat3-tuplesky-one, args: "--store tuplesky --mode one --beat 3 --fault none --nodes 3000 --pods 600" }
+          - { name: beat3-tuplesky-split, args: "--store tuplesky --mode split --beat 3 --fault none --nodes 3000 --pods 600" }
+          - { name: beat3-tuplesky-local, args: "--store tuplesky --mode local --beat 3 --fault none --nodes 3000 --pods 600" }
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
