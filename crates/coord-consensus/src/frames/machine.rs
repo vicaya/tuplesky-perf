@@ -401,6 +401,8 @@ pub struct Machine {
     then: Vec<Then>,
     /// The end this follower accepted at a ballot, and the place it has there.
     ack: Option<(Ballot, usize, Place)>,
+    /// An experiment's: frames that came before their turn.
+    early: (Option<Ballot>, BTreeMap<usize, (Place, Vec<LogEntry>)>),
     /// From where on the log has commands taken ahead in this turn.
     ahead: Option<usize>,
 
@@ -702,6 +704,7 @@ impl Machine {
             sends: Vec::new(),
             then: Vec::new(),
             ack: None,
+            early: (None, BTreeMap::new()),
             ahead: None,
             last: 0,
             done: 0,
@@ -1034,6 +1037,18 @@ impl Machine {
     }
 
     fn on_frame(&mut self, ballot: Ballot, after: Place, frame: Vec<LogEntry>) {
+        self.take_frame(ballot, after, frame);
+        // An experiment's: what came before its turn follows now.
+        while let Some(first) = self.early.1.first_entry()
+            && self.early.0 == Some(ballot)
+            && *first.key() <= self.log.accepted()
+        {
+            let (after, frame) = first.remove();
+            self.take_frame(ballot, after, frame);
+        }
+    }
+
+    fn take_frame(&mut self, ballot: Ballot, after: Place, frame: Vec<LogEntry>) {
         // A restarted leader still follows its ballot, but takes nothing of it.
         if ballot.leader == self.domain.me || !self.log.follows(&ballot) {
             return;
@@ -1047,6 +1062,7 @@ impl Machine {
         let same = self.shared(from, &entries);
         match self.log.take_frame(&ballot, from, &after.digest, &entries) {
             Ok(end) => {
+                gap_ends();
                 if same < frame.len() {
                     self.keep(from, same, frame, Some(ballot));
                 } else if self.log.accepted() > had {
@@ -1057,7 +1073,18 @@ impl Machine {
             }
             // The frames before it are lost. What the voter has says where to
             // go on from.
-            Err(Refusal::Gap) => self.acknowledge(ballot, had),
+            Err(Refusal::Gap) => {
+                said("gaps", 1);
+                gap_begins();
+                if self.early.0 != Some(ballot) {
+                    self.early = (Some(ballot), BTreeMap::new());
+                }
+                if holds() && self.early.1.len() < 64 {
+                    self.early.1.insert(from, (after, frame));
+                } else {
+                    self.acknowledge(ballot, had);
+                }
+            }
             // It learned what a higher ballot decided.
             Err(_) => {}
         }
@@ -1228,7 +1255,11 @@ impl Machine {
             {
                 self.learn(has, &digest, Vec::new());
             }
-            self.acknowledge(ballot, has);
+            said("decided early", 1);
+            gap_begins();
+            if !holds() {
+                self.acknowledge(ballot, has);
+            }
         } else {
             let from = ballot.leader;
             // What is being fetched is not given up for a longer log: under load
@@ -2174,6 +2205,7 @@ impl Machine {
         }
         reign.announced = 0;
         for (to, end) in behind {
+            said("ticks that send again", 1);
             match (end, &sync) {
                 // One frame is enough to hear whether it is there.
                 (Some(end), _) => self.send_again(to, end, 1),
@@ -2662,6 +2694,7 @@ impl Machine {
             if at < self.written {
                 let rest = self.kept_log.between(at, self.written);
                 let end = at + portion(rest, self.domain.limits.frame);
+                said("commands sent again", end - at);
                 self.send_frame(to, at, end);
                 at = end;
             }
@@ -2780,5 +2813,54 @@ impl Fetch {
             core::cmp::Ordering::Equal if self.at == self.digest => Some(true),
             _ => None,
         }
+    }
+}
+
+/// An experiment's: how often something happened, said at each doubling.
+fn said(what: &'static str, n: usize) {
+    extern crate std;
+    use std::sync::Mutex;
+    static SEEN: Mutex<BTreeMap<&'static str, usize>> = Mutex::new(BTreeMap::new());
+    let mut seen = SEEN.lock().unwrap();
+    let count = seen.entry(what).or_default();
+    let before = count.checked_ilog2();
+    *count += n;
+    if count.checked_ilog2() != before {
+        std::eprintln!("experiment: {what} {count}");
+    }
+}
+
+fn holds() -> bool {
+    extern crate std;
+    static HOLDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HOLDS.get_or_init(|| std::env::var_os("WAN_EXPERIMENT_HOLD").is_some())
+}
+
+mod gap {
+    extern crate std;
+    pub static SINCE: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+}
+
+fn gap_begins() {
+    extern crate std;
+    gap::SINCE
+        .lock()
+        .unwrap()
+        .get_or_insert_with(std::time::Instant::now);
+}
+
+fn gap_ends() {
+    if let Some(since) = gap::SINCE.lock().unwrap().take() {
+        let ms = since.elapsed().as_millis();
+        said(
+            match ms {
+                0..2 => "gap under 2 ms",
+                2..10 => "gap under 10 ms",
+                10..60 => "gap under 60 ms",
+                60..200 => "gap under 200 ms",
+                _ => "gap longer",
+            },
+            1,
+        );
     }
 }

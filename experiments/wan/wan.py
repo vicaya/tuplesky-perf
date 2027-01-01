@@ -162,13 +162,14 @@ class Etcd:
 class TupleSky:
     protocol = "native"
     env = {}
+    coordd = "coordd"
     settle = 5
     def start(self, d):
         self.dir = d
         hosts = ",".join(f"n{i + 1}={IP[i]}:7001:7002" for i in range(3))
         sh(f"{BIN}/coord-harness provision --dir {d} --hosts {hosts}")
         self.nodes = [spawn(i, [f"{BIN}/coord-harness", "start", "--dir", d, "--node", str(i + 1), "--coordd",
-            f"{BIN}/coordd", "--init"], f"{self.name}-{i}", self.env) for i in range(3)]
+            f"{BIN}/{self.coordd}", "--init"], f"{self.name}-{i}", self.env) for i in range(3)]
         for _ in range(60):
             time.sleep(1)
             if all("harness node-ready" in open(f"{OUT}/{self.name}-{i}.log").read() for i in range(3)):
@@ -202,6 +203,22 @@ class HereBoth(TupleSky):
     env = {**HereStreams.env, **Window.env}
 
 SYSTEMS = {"tuplesky-here-both": HereBoth, "tuplesky-here": Here, "tuplesky-here-streams": HereStreams, "tuplesky-window": Window, "quepaxa": QuePaxa, "quepaxa-placement": Placement, "etcd": Etcd, "tuplesky-relay": TupleSky, "tuplesky-fanout": FanOut}
+def variant(**env):
+    return type("Variant", (TupleSky,), {"env": env})
+
+class Before(TupleSky):
+    """The build before the transport's limits were changed."""
+    coordd = "coordd-before"
+
+SYSTEMS |= {
+    "v-before": Before,
+    "v-hold": variant(WAN_EXPERIMENT_HOLD="1"),
+    "v-main": variant(),
+    "v-fifo": variant(WAN_EXPERIMENT_FIFO="1"),
+    "v-window": variant(WAN_EXPERIMENT_STREAM_WINDOW=str(2 << 20)),
+    "v-window-fifo": variant(WAN_EXPERIMENT_STREAM_WINDOW=str(2 << 20), WAN_EXPERIMENT_FIFO="1"),
+    "v-all": variant(WAN_EXPERIMENT_STREAM_WINDOW=str(2 << 20), WAN_EXPERIMENT_FIFO="1", WAN_EXPERIMENT_UNARY_STREAMS="1024"),
+}
 instance = [0]
 
 def load(system, regions, rate, secs, tag, gets=0.0, kill_at=None, kill=0):

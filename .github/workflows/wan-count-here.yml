@@ -6,7 +6,7 @@ name: WAN count-here
 on:
   push:
     branches: [claude/trusting-albattani-tn3ca2]
-    paths: [experiments/wan/**, .github/workflows/wan-count-here.yml]
+    paths: [experiments/wan/COUNT_HERE]
 
 permissions:
   contents: read

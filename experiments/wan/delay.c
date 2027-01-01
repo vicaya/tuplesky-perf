@@ -19,6 +19,7 @@
 #define MTU 1600
 typedef struct { uint64_t at; int n; unsigned char b[MTU]; } Pkt;
 typedef struct { Pkt *q; unsigned head, tail; pthread_mutex_t m; pthread_cond_t c; uint64_t d; int to; unsigned long lost; } Link;
+static double loss; /* WAN_LOSS: the part of all packets that never arrive */
 static int fd[3]; static Link L[3][3];
 static uint64_t now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000000000ull + t.tv_nsec; }
 static int tun(int i) {
@@ -29,9 +30,10 @@ static int tun(int i) {
   return f;
 }
 static void *reader(void *a) {
-  long i = (long)a; unsigned char b[MTU];
+  long i = (long)a; unsigned char b[MTU]; unsigned seed = 7 + i;
   for (;;) {
     int n = read(fd[i], b, MTU); if (n < 20 || b[0] >> 4 != 4) continue;
+    if (loss && (seed = seed * 1103515245u + 12345u) / 4294967296.0 < loss) continue;
     uint64_t t = now(); int to = b[19] - 1; if (to < 0 || to > 2 || to == i) continue;
     Link *l = &L[i][to]; pthread_mutex_lock(&l->m);
     if (l->tail - l->head < CAP) { Pkt *p = &l->q[l->tail++ % CAP]; p->at = t + l->d; p->n = n; memcpy(p->b, b, n); pthread_cond_signal(&l->c); } else l->lost++;
@@ -50,6 +52,7 @@ static void *writer(void *a) {
 }
 int main(int c, char **v) {
   double r[3][3] = {0}; r[0][1] = r[1][0] = atof(v[1]); r[0][2] = r[2][0] = atof(v[2]); r[1][2] = r[2][1] = atof(v[3]);
+  if (getenv("WAN_LOSS")) loss = atof(getenv("WAN_LOSS"));
   for (int i = 0; i < 3; i++) fd[i] = tun(i);
   pthread_t t;
   for (long i = 0; i < 3; i++) for (int j = 0; j < 3; j++) if (i != j) {

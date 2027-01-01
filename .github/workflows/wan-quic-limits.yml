@@ -1,0 +1,86 @@
+name: WAN QUIC limits
+
+# An experiment: the transport before and after its stream window, its order of sending and
+# its forwarding cap were changed, over three emulated regions and on a LAN
+# (experiments/wan).
+on:
+  push:
+    branches: [claude/trusting-albattani-tn3ca2]
+    paths: [.github/workflows/wan-quic-limits.yml]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BEFORE: 9e511d6
+  QUEPAXA_REF: 239a9a187ef8291d1dca41077650f4e0599ab1d6
+  ETCD: v3.7.2
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with: { fetch-depth: 0 }
+      - name: Build
+        run: |
+          mkdir bin
+          git worktree add -q ../before "$BEFORE"
+          (cd ../before && CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" cargo build --locked --release -p coordd --features coordd/frame-ballots-without-activation)
+          cp target/release/coordd bin/coordd-before
+          cargo build --locked --release -p coordd -p coord-harness -p coord-wan-bench \
+            --features coordd/frame-ballots-without-activation
+          cp target/release/{coordd,coord-harness,wan-load} bin/
+          ! cmp bin/coordd bin/coordd-before
+          git clone -q https://github.com/vicaya/quepaxa ../qp && git -C ../qp checkout -q "$QUEPAXA_REF"
+          (cd ../qp && cargo build --locked --release -p kv-tokio)
+          cp ../qp/target/release/{kv-tokio,kv-bench} bin/
+          curl -sSfL "https://github.com/etcd-io/etcd/releases/download/$ETCD/etcd-$ETCD-linux-amd64.tar.gz" -o etcd.tgz
+          curl -sSfL "https://github.com/etcd-io/etcd/releases/download/$ETCD/SHA256SUMS" | grep "etcd-$ETCD-linux-amd64.tar.gz" | sed 's/ .*/  etcd.tgz/' | sha256sum -c
+          tar xzf etcd.tgz -C bin --strip-components 1 --no-same-owner "etcd-$ETCD-linux-amd64/etcd" "etcd-$ETCD-linux-amd64/etcdctl"
+          strip bin/* && tar czf bin.tgz bin && ls -l bin
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with: { name: bin, path: bin.tgz, retention-days: 3 }
+
+  measure:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        order: [0, 1]
+        cell:
+          - { rtt: "70/80/140", value: 256 }
+          - { rtt: "70/80/140", value: 4096 }
+          - { rtt: "70/80/140", value: 16384 }
+          - { rtt: "100/100/100", value: 256 }
+          - { rtt: "0", value: 256 }
+          - { rtt: "0", value: 16384 }
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with: { name: bin }
+      - name: Netem
+        run: |
+          sudo modprobe -a sch_prio sch_netem cls_u32 || {
+            sudo apt-get update -q && sudo apt-get install -yq "linux-modules-extra-$(uname -r)"
+            sudo modprobe -a sch_prio sch_netem cls_u32
+          }
+          lscpu | grep 'Model name'; tar xzf bin.tgz
+      - name: Measure
+        run: sudo python3 -u experiments/wan/wan.py --bin bin --out out --rtt '${{ matrix.cell.rtt }}' --order ${{ matrix.order }} --value-bytes ${{ matrix.cell.value }} --systems v-before,v-main,v-hold,quepaxa,etcd --only warm,all-100,all-300
+      - name: Results
+        if: always()
+        run: sudo chown -R "$USER" out && cat out/results.jsonl; grep -h experiment out/v-*.log | sort | uniq -c | sort -n | tail -40
+      - id: name
+        if: always()
+        run: echo "name=$(echo 'limits-${{ matrix.cell.rtt }}-${{ matrix.cell.value }}-${{ matrix.order }}' | tr / _)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with: { name: "${{ steps.name.outputs.name }}", path: out, retention-days: 14 }
