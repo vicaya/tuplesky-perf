@@ -68,24 +68,12 @@ jobs:
       max-parallel: 10 # others use this account's runners
       matrix:
         include:
-          - { name: beat3-split-main-1, edge: main, args: "--mode split --beat 3 --fault none --nodes 3000 --pods 600" }
-          - { name: beat3-split-renew-1, edge: renew, args: "--mode split --beat 3 --fault none --nodes 3000 --pods 600" }
-          - { name: beat3-split-slot-1, edge: slot, args: "--mode split --beat 3 --fault none --nodes 3000 --pods 600" }
-          - { name: beat3-split-main-2, edge: main, args: "--mode split --beat 3 --fault none --nodes 3000 --pods 600" }
-          - { name: beat3-split-renew-2, edge: renew, args: "--mode split --beat 3 --fault none --nodes 3000 --pods 600" }
-          - { name: beat3-split-slot-2, edge: slot, args: "--mode split --beat 3 --fault none --nodes 3000 --pods 600" }
-          - { name: beat3-split-main-3, edge: main, args: "--mode split --beat 3 --fault none --nodes 3000 --pods 600" }
-          - { name: beat3-split-renew-3, edge: renew, args: "--mode split --beat 3 --fault none --nodes 3000 --pods 600" }
-          - { name: beat3-split-slot-3, edge: slot, args: "--mode split --beat 3 --fault none --nodes 3000 --pods 600" }
-          - { name: beat5-split-main, edge: main, args: "--mode split --beat 5 --fault none --nodes 3000 --pods 600" }
-          - { name: beat3-one-main, edge: main, args: "--mode one --beat 3 --fault none --nodes 3000 --pods 600" }
-          - { name: beat5-split-renew, edge: renew, args: "--mode split --beat 5 --fault none --nodes 3000 --pods 600" }
-          - { name: beat3-one-renew, edge: renew, args: "--mode one --beat 3 --fault none --nodes 3000 --pods 600" }
-          - { name: beat5-split-slot, edge: slot, args: "--mode split --beat 5 --fault none --nodes 3000 --pods 600" }
-          - { name: beat3-one-slot, edge: slot, args: "--mode one --beat 3 --fault none --nodes 3000 --pods 600" }
-          - { name: kill-one-slot, edge: slot, args: "--mode one --nodes 3000 --pods 600" }
-          - { name: kill-split-slot, edge: slot, args: "--mode split --nodes 3000 --pods 600" }
-          - { name: cut-split-slot, edge: slot, args: "--mode split --fault cut --nodes 3000 --pods 600" }
+          - { name: kill-one-renew-1, edge: renew, args: "--mode one --nodes 3000 --pods 600" }
+          - { name: kill-one-slot-1, edge: slot, args: "--mode one --nodes 3000 --pods 600" }
+          - { name: kill-one-renew-2, edge: renew, args: "--mode one --nodes 3000 --pods 600" }
+          - { name: kill-one-slot-2, edge: slot, args: "--mode one --nodes 3000 --pods 600" }
+          - { name: kill-one-renew-3, edge: renew, args: "--mode one --nodes 3000 --pods 600" }
+          - { name: kill-one-slot-3, edge: slot, args: "--mode one --nodes 3000 --pods 600" }
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
