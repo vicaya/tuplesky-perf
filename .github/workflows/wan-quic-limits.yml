@@ -31,8 +31,10 @@ jobs:
         run: |
           mkdir bin
           git worktree add -q ../before "$BEFORE"
-          (cd ../before && CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" cargo build --locked --release -p coordd --features coordd/frame-ballots-without-activation)
-          cp target/release/coordd bin/coordd-before
+          # In a target of its own: cargo goes by the sources' times, and takes what it built
+          # of the older ones for these.
+          (cd ../before && cargo build --locked --release -p coordd --features coordd/frame-ballots-without-activation)
+          mv ../before/target/release/coordd bin/coordd-before && rm -rf ../before/target
           cargo build --locked --release -p coordd -p coord-harness -p coord-wan-bench \
             --features coordd/frame-ballots-without-activation
           cp target/release/{coordd,coord-harness,wan-load} bin/
@@ -74,7 +76,7 @@ jobs:
           }
           lscpu | grep 'Model name'; tar xzf bin.tgz
       - name: Measure
-        run: sudo python3 -u experiments/wan/wan.py --bin bin --out out --rtt '${{ matrix.cell.rtt }}' --order ${{ matrix.order }} --value-bytes ${{ matrix.cell.value }} --systems v-before,v-main,v-hold,quepaxa,etcd --only warm,all-100,all-300
+        run: sudo python3 -u experiments/wan/wan.py --bin bin --out out --rtt '${{ matrix.cell.rtt }}' --order ${{ matrix.order }} --value-bytes ${{ matrix.cell.value }} --systems v-before,v-drop,v-main,quepaxa,etcd --only warm,all-100,all-300
       - name: Results
         if: always()
         run: sudo chown -R "$USER" out && cat out/results.jsonl; grep -h experiment out/v-*.log | sort | uniq -c | sort -n | tail -40

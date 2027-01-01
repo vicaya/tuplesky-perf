@@ -203,22 +203,15 @@ class HereBoth(TupleSky):
     env = {**HereStreams.env, **Window.env}
 
 SYSTEMS = {"tuplesky-here-both": HereBoth, "tuplesky-here": Here, "tuplesky-here-streams": HereStreams, "tuplesky-window": Window, "quepaxa": QuePaxa, "quepaxa-placement": Placement, "etcd": Etcd, "tuplesky-relay": TupleSky, "tuplesky-fanout": FanOut}
-def variant(**env):
-    return type("Variant", (TupleSky,), {"env": env})
-
 class Before(TupleSky):
     """The build before the transport's limits were changed."""
     coordd = "coordd-before"
 
-SYSTEMS |= {
-    "v-before": Before,
-    "v-hold": variant(WAN_EXPERIMENT_HOLD="1"),
-    "v-main": variant(),
-    "v-fifo": variant(WAN_EXPERIMENT_FIFO="1"),
-    "v-window": variant(WAN_EXPERIMENT_STREAM_WINDOW=str(2 << 20)),
-    "v-window-fifo": variant(WAN_EXPERIMENT_STREAM_WINDOW=str(2 << 20), WAN_EXPERIMENT_FIFO="1"),
-    "v-all": variant(WAN_EXPERIMENT_STREAM_WINDOW=str(2 << 20), WAN_EXPERIMENT_FIFO="1", WAN_EXPERIMENT_UNARY_STREAMS="1024"),
-}
+class Drop(TupleSky):
+    """The transport's changes alone: a follower drops what came early."""
+    env = {"WAN_EXPERIMENT_DROP": "1"}
+
+SYSTEMS |= {"v-before": Before, "v-drop": Drop, "v-main": TupleSky}
 instance = [0]
 
 def load(system, regions, rate, secs, tag, gets=0.0, kill_at=None, kill=0):

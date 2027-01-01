@@ -117,6 +117,36 @@ const OLDER_ROWS: usize = 512;
 /// What a key, or a row without its commands, takes at most.
 const ROW: usize = 256;
 
+/// Frames that came before the ones they follow. Each stream between voters has a
+/// reader of its own, so a frame can be a moment ahead of the one sent before it.
+/// Dropped, it would be sent again, a round trip later, with all that came since.
+#[derive(Clone, Debug, Default)]
+struct Early {
+    /// By where they start, each with its ballot.
+    frames: BTreeMap<usize, (Ballot, Place, Vec<LogEntry>)>,
+    bytes: usize,
+}
+
+impl Early {
+    /// Keeps a frame that starts at `from`, while that is no more than `most` bytes
+    /// in all.
+    fn keep(&mut self, from: usize, frame: (Ballot, Place, Vec<LogEntry>), most: usize) {
+        let bytes = self.bytes + weight(&frame.2);
+        if bytes <= most && !self.frames.contains_key(&from) {
+            self.bytes = bytes;
+            self.frames.insert(from, frame);
+        }
+    }
+
+    /// The first one, if it follows a log of `end` commands.
+    fn next(&mut self, end: usize) -> Option<(Ballot, Place, Vec<LogEntry>)> {
+        let first = self.frames.first_entry().filter(|f| *f.key() <= end)?;
+        let frame = first.remove();
+        self.bytes -= weight(&frame.2);
+        Some(frame)
+    }
+}
+
 /// What one voter says to another.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Say {
@@ -386,6 +416,8 @@ pub struct Machine {
     drop_at: usize,
     /// What others lack that only the store has.
     older: Vec<Older>,
+    /// What came before the frames that it follows.
+    early: Early,
     /// The stores that an installed Sync counted.
     counted: BTreeMap<ReplicaId, CountedStore>,
     /// It is on its way to its ballot ([`Machine::cross`]), and no row is of its log
@@ -401,8 +433,6 @@ pub struct Machine {
     then: Vec<Then>,
     /// The end this follower accepted at a ballot, and the place it has there.
     ack: Option<(Ballot, usize, Place)>,
-    /// An experiment's: frames that came before their turn.
-    early: (Option<Ballot>, BTreeMap<usize, (Place, Vec<LogEntry>)>),
     /// From where on the log has commands taken ahead in this turn.
     ahead: Option<usize>,
 
@@ -696,6 +726,7 @@ impl Machine {
             learning: None,
             further: None,
             staged: None,
+            early: Early::default(),
             counted: BTreeMap::new(),
             crossing: None,
             sealed: Vec::new(),
@@ -704,7 +735,6 @@ impl Machine {
             sends: Vec::new(),
             then: Vec::new(),
             ack: None,
-            early: (None, BTreeMap::new()),
             ahead: None,
             last: 0,
             done: 0,
@@ -1038,12 +1068,7 @@ impl Machine {
 
     fn on_frame(&mut self, ballot: Ballot, after: Place, frame: Vec<LogEntry>) {
         self.take_frame(ballot, after, frame);
-        // An experiment's: what came before its turn follows now.
-        while let Some(first) = self.early.1.first_entry()
-            && self.early.0 == Some(ballot)
-            && *first.key() <= self.log.accepted()
-        {
-            let (after, frame) = first.remove();
+        while let Some((ballot, after, frame)) = self.early.next(self.log.accepted()) {
             self.take_frame(ballot, after, frame);
         }
     }
@@ -1062,7 +1087,6 @@ impl Machine {
         let same = self.shared(from, &entries);
         match self.log.take_frame(&ballot, from, &after.digest, &entries) {
             Ok(end) => {
-                gap_ends();
                 if same < frame.len() {
                     self.keep(from, same, frame, Some(ballot));
                 } else if self.log.accepted() > had {
@@ -1071,19 +1095,15 @@ impl Machine {
                 }
                 self.acknowledge(ballot, end);
             }
-            // The frames before it are lost. What the voter has says where to
-            // go on from.
+            // The frames before it are lost, or it overtook them. What the voter has
+            // says where to go on from, and if they come after all, so does this one.
             Err(Refusal::Gap) => {
                 said("gaps", 1);
-                gap_begins();
-                if self.early.0 != Some(ballot) {
-                    self.early = (Some(ballot), BTreeMap::new());
+                if from > had && !drops() {
+                    let most = REPAIR_FRAMES * self.domain.limits.frame;
+                    self.early.keep(from, (ballot, after, frame), most);
                 }
-                if holds() && self.early.1.len() < 64 {
-                    self.early.1.insert(from, (after, frame));
-                } else {
-                    self.acknowledge(ballot, had);
-                }
+                self.acknowledge(ballot, had);
             }
             // It learned what a higher ballot decided.
             Err(_) => {}
@@ -1255,11 +1275,7 @@ impl Machine {
             {
                 self.learn(has, &digest, Vec::new());
             }
-            said("decided early", 1);
-            gap_begins();
-            if !holds() {
-                self.acknowledge(ballot, has);
-            }
+            self.acknowledge(ballot, has);
         } else {
             let from = ballot.leader;
             // What is being fetched is not given up for a longer log: under load
@@ -1356,6 +1372,7 @@ impl Machine {
                 self.reign = None;
                 self.candidacy = None;
                 self.taking = None;
+                self.early = Early::default();
                 self.room(ROW, 1);
                 self.write_promise();
                 self.then.push(Then::Promised(ballot));
@@ -2205,7 +2222,6 @@ impl Machine {
         }
         reign.announced = 0;
         for (to, end) in behind {
-            said("ticks that send again", 1);
             match (end, &sync) {
                 // One frame is enough to hear whether it is there.
                 (Some(end), _) => self.send_again(to, end, 1),
@@ -2830,37 +2846,9 @@ fn said(what: &'static str, n: usize) {
     }
 }
 
-fn holds() -> bool {
+/// An experiment's: a frame that came early is dropped, as it was.
+fn drops() -> bool {
     extern crate std;
-    static HOLDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *HOLDS.get_or_init(|| std::env::var_os("WAN_EXPERIMENT_HOLD").is_some())
-}
-
-mod gap {
-    extern crate std;
-    pub static SINCE: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
-}
-
-fn gap_begins() {
-    extern crate std;
-    gap::SINCE
-        .lock()
-        .unwrap()
-        .get_or_insert_with(std::time::Instant::now);
-}
-
-fn gap_ends() {
-    if let Some(since) = gap::SINCE.lock().unwrap().take() {
-        let ms = since.elapsed().as_millis();
-        said(
-            match ms {
-                0..2 => "gap under 2 ms",
-                2..10 => "gap under 10 ms",
-                10..60 => "gap under 60 ms",
-                60..200 => "gap under 200 ms",
-                _ => "gap longer",
-            },
-            1,
-        );
-    }
+    static DROPS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DROPS.get_or_init(|| std::env::var_os("WAN_EXPERIMENT_DROP").is_some())
 }

@@ -126,6 +126,9 @@ struct Sim {
     dropped: usize,
     older: usize,
     limits: Limits,
+    /// Followers count votes ([`Machine::count_here`]), and how often one knew first.
+    here: bool,
+    first_here: usize,
     /// One leader, and nobody crashes or campaigns.
     calm: bool,
     /// Batches with staged rows in them, and restarts that found some.
@@ -176,11 +179,23 @@ impl Sim {
             dropped: 0,
             older: 0,
             limits,
+            here: false,
+            first_here: 0,
             calm: false,
             staged: 0,
             interrupted: 0,
             staging: None,
         }
+    }
+
+    /// The same, with followers that count votes.
+    fn counting(n: usize, seed: u64) -> Self {
+        let mut sim = Self::new(n, seed);
+        sim.here = true;
+        for voter in &mut sim.voters {
+            voter.machine.count_here(true);
+        }
+        sim
     }
 
     /// Ends the voter's turn, unless more is to happen in it.
@@ -260,11 +275,20 @@ impl Sim {
             "seed {}: two logs decided",
             self.seed
         );
+        if known.len() > both && machine.leads().is_none() {
+            self.first_here += 1;
+        }
         self.decided.extend_from_slice(&known[both..]);
     }
 
+    /// The next message of a link, or at times one that overtook it: what a voter says
+    /// goes on several streams, each with a reader of its own.
     fn deliver(&mut self, from: usize, to: usize, again: bool) {
+        let overtakes = self.rng.below(8) == 0;
         let link = self.links.entry((from, to)).or_default();
+        if overtakes && link.len() > 1 {
+            link.swap(0, 1);
+        }
         let Some(say) = link.pop_front() else {
             return;
         };
@@ -341,6 +365,7 @@ impl Sim {
             &voter.disk,
             voter.executed,
         );
+        voter.machine.count_here(self.here);
         self.turn(v);
     }
 
@@ -533,13 +558,27 @@ fn boot(domain: Domain, disk: &Disk, executed: usize) -> Machine {
 
 #[test]
 fn every_run_decides_one_log_and_goes_on() {
+    every_run(false);
+}
+
+#[test]
+fn every_run_decides_one_log_where_followers_count() {
+    every_run(true);
+}
+
+fn every_run(here: bool) {
     let runs = std::env::var("FRAME_RUNS").map_or(1_000, |n| n.parse().unwrap());
+    let mut first_here = 0;
     let (mut decided, mut crashes, mut led, mut ahead, mut parts) = (0, 0, 0, 0, 0);
     let (mut staged, mut interrupted) = (0, 0);
     let (mut dropped, mut older) = (0, 0);
     for seed in 1..=runs {
         let n = if seed % 3 == 0 { 5 } else { 3 };
-        let mut sim = Sim::new(n, seed);
+        let mut sim = if here {
+            Sim::counting(n, seed)
+        } else {
+            Sim::new(n, seed)
+        };
         for v in 0..n {
             sim.turn(v);
         }
@@ -557,8 +596,11 @@ fn every_run_decides_one_log_and_goes_on() {
         parts += sim.parts;
         dropped += sim.dropped;
         older += sim.older;
+        first_here += sim.first_here;
     }
     println!("{decided} decided, {crashes} crashes, {led} led, {ahead} votes ahead, {parts} parts");
+    println!("a follower knew first {first_here} times");
+    assert!(!here || first_here > runs as usize);
     println!("{staged} batches with staged rows, {interrupted} restarts that found some");
     println!("{dropped} dropped, {older} messages of what only a store had");
     assert!(staged > runs as usize && interrupted > 0);
@@ -909,6 +951,82 @@ fn a_leader_waits_for_its_journal() {
     assert_eq!((without.decided(), without.journaled()), (1, 0));
     leader.durable(turn.batches[0].id);
     assert_eq!((leader.decided(), leader.journaled()), (1, 1));
+}
+
+/// Rule 6 at a follower that counts: its own vote and the leader's decide, each only once
+/// its voter's journal has the frame, and in whichever order they come.
+#[test]
+fn a_follower_counts_what_is_durable() {
+    let first = ballot(1, 0);
+    let accepted = |voter: usize, commands: &[u64]| FrameMessage::Accepted {
+        ballot: first,
+        replica: replica(voter),
+        through: place(commands),
+    };
+    let follower = |n: usize| {
+        let mut follower = Machine::new(domain(1, n), first, false).unwrap();
+        follower.count_here(true);
+        follower.finish();
+        follower
+    };
+
+    // The leader says its vote when its journal has the frame, and not with the frame.
+    let mut leader = Machine::new(domain(0, 3), first, true).unwrap();
+    leader.count_here(true);
+    leader.finish();
+    leader.propose(command(1)).unwrap();
+    let turn = leader.turn();
+    let vote = |sends: &[Send]| {
+        let is = |s: &&Send| s.say == Say::Frame(accepted(0, &[1]));
+        sends.iter().filter(is).count()
+    };
+    assert_eq!((turn.sends.len(), vote(&turn.sends)), (2, 0));
+    leader.durable(turn.batches[0].id);
+    assert!(leader.has_sends());
+    assert_eq!(vote(&leader.take_sends()), 2);
+    assert!(!leader.has_sends(), "it says so once");
+
+    // The leader's vote first, and then the follower's own.
+    let mut voter = follower(3);
+    voter.hear(0, frame(first, &[1]));
+    let turn = voter.turn();
+    voter.hear(0, accepted(0, &[1]));
+    assert_eq!(voter.decided(), 0, "its own journal has not the frame");
+    voter.durable(turn.batches[0].id);
+    assert_eq!(voter.decided(), 1);
+
+    // And the other way round. A vote for more than it has decides what it has.
+    let mut voter = follower(3);
+    voter.hear(0, frame(first, &[1]));
+    voter.finish();
+    assert_eq!(voter.decided(), 0, "one durable copy that it knows of");
+    voter.hear(0, accepted(0, &[1, 2]));
+    assert_eq!((voter.decided(), voter.fault()), (1, None));
+
+    // Neither another ballot's vote counts, nor one for another log.
+    let mut voter = follower(3);
+    voter.hear(0, frame(first, &[1]));
+    voter.finish();
+    voter.hear(0, accepted(0, &[5]));
+    voter.hear(
+        2,
+        FrameMessage::Accepted {
+            ballot: ballot(2, 2),
+            replica: replica(2),
+            through: place(&[1]),
+        },
+    );
+    assert_eq!((voter.decided(), voter.fault()), (0, None));
+
+    // Of five voters it takes a third, so followers tell each other.
+    let mut voter = follower(5);
+    voter.hear(0, frame(first, &[1]));
+    let said = voter.finish();
+    assert_eq!(said, vec![accepted(1, &[1]); 4]);
+    voter.hear(0, accepted(0, &[1]));
+    assert_eq!(voter.decided(), 0);
+    voter.hear(3, accepted(3, &[1]));
+    assert_eq!(voter.decided(), 1);
 }
 
 /// Rule 9: a candidate asks once its own promise is durable, and says its Sync
@@ -1755,6 +1873,98 @@ fn a_frame_that_comes_twice_is_no_gap() {
         assert!(domain.sent <= most, "{} sent for {new}", domain.sent);
         assert!(domain.behind() <= 20 * 3 * DELAY as usize);
     }
+}
+
+/// A frame that overtook the one before it is not sent again: it follows as soon as
+/// that one comes. The voter still says where it is at once, as that may be lost.
+#[test]
+fn a_frame_that_came_early_waits_for_the_one_before_it() {
+    let first = ballot(1, 0);
+    let after = |commands: &[u64], c: u64| FrameMessage::Frame {
+        ballot: first,
+        after: place(commands),
+        entries: vec![command(c)],
+    };
+    let said = |through| FrameMessage::Accepted {
+        ballot: first,
+        replica: replica(1),
+        through,
+    };
+    let mut voter = started(1);
+    for (early, c) in [(&[1, 2][..], 3), (&[1, 2, 3, 4][..], 5), (&[1][..], 2)] {
+        voter.hear(0, after(early, c));
+        let answer = voter.finish();
+        assert!(answer.contains(&said(start())), "{answer:?}");
+        assert_eq!(voter.entries(), []);
+    }
+    voter.hear(0, after(&[], 1));
+    let answer = voter.finish();
+    assert!(answer.contains(&said(place(&[1, 2, 3]))), "{answer:?}");
+    assert_eq!(voter.entries(), [1, 2, 3].map(command));
+    // The fifth still waits for the fourth.
+    voter.hear(0, after(&[1, 2, 3], 4));
+    let answer = voter.finish();
+    let all = said(place(&[1, 2, 3, 4, 5]));
+    assert!(answer.contains(&all), "{answer:?}");
+}
+
+/// What came early is of its ballot. In a later one the voter has another log: the frame
+/// says nothing of that, and is not in the way of one that does.
+#[test]
+fn what_came_early_goes_with_its_ballot() {
+    let (first, second) = (ballot(1, 0), ballot(2, 2));
+    let one = |ballot, before: &[u64], c| FrameMessage::Frame {
+        ballot,
+        after: place(before),
+        entries: vec![command(c)],
+    };
+    let mut voter = started(1);
+    voter.hear(0, one(first, &[], 1));
+    voter.hear(0, one(first, &[1, 2], 3));
+    voter.finish();
+    voter.hear(2, sync(second, first, &[1]));
+    voter.finish();
+    voter.hear(2, one(second, &[1, 7], 8));
+    voter.finish();
+    assert_eq!(voter.entries(), [command(1)]);
+    voter.hear(2, one(second, &[1], 7));
+    voter.finish();
+    assert_eq!(voter.entries(), [1, 7, 8].map(command));
+}
+
+/// A voter keeps early frames up to what its leader sends again at once. What it did not
+/// keep is sent again, as before, and then there is room for others.
+#[test]
+fn early_frames_are_kept_up_to_a_bound() {
+    let first = ballot(1, 0);
+    let domain = Domain {
+        limits: SMALL,
+        ..domain(1, 3)
+    };
+    let mut voter = Machine::new(domain, first, true).unwrap();
+    voter.finish();
+    let log: Vec<u64> = (1..=60).collect();
+    let mut has = 0;
+    for _ in 0..3 {
+        // All but the next one, and then that one.
+        for at in (has + 1..log.len()).chain([has]) {
+            voter.hear(
+                0,
+                FrameMessage::Frame {
+                    ballot: first,
+                    after: place(&log[..at]),
+                    entries: vec![command(log[at])],
+                },
+            );
+            voter.finish();
+        }
+        // Four frames of 3,000 bytes, where a command and its row count some 1,600.
+        let now = voter.entries().len();
+        assert_eq!(now - has, 1 + 7, "after {has}");
+        has = now;
+    }
+    let entries: Vec<LogEntry> = log[..has].iter().map(|c| command(*c)).collect();
+    assert!(voter.entries() == entries);
 }
 
 /// A voter that is being repaired goes on learning what is decided.
