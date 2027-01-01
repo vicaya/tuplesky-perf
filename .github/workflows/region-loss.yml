@@ -17,6 +17,8 @@ concurrency:
 env:
   SOURCE: f328ed25 # claude/trusting-albattani-tn3ca2 of tuplesky/tuplesky
   EDGE: 076fa5b6 # claude/fix-client-window-lockout of tuplesky/tuplesky (its issue 538)
+  # Three edges: "main", without the fix; "renew", with it; and "slot", which also takes a
+  # sequence only once it has a slot to send it in (edge-slot.patch).
   K3S: v1.34.2+k3s1
   KUBE: v1.34.2
   KWOK: v0.7.0
@@ -34,7 +36,11 @@ jobs:
           git clone -q --filter=blob:none https://github.com/tuplesky/tuplesky ../src && git -C ../src checkout -q "$SOURCE"
           (cd ../src && git apply "$GITHUB_WORKSPACE/experiments/region-loss/coordd.patch" &&
             cargo build --locked --release -p coordd -p coord-harness &&
-            git worktree add -q ../edge "$EDGE" && cd ../edge/adapters/kine && go build -o "$GITHUB_WORKSPACE/bin/kine-coord" ./cmd/kine-coord)
+            cd adapters/kine && go build -o "$GITHUB_WORKSPACE/bin/kine-coord-main" ./cmd/kine-coord &&
+            git worktree add -q ../../../edge "$EDGE" && cd ../../../edge/adapters/kine &&
+            go build -o "$GITHUB_WORKSPACE/bin/kine-coord-renew" ./cmd/kine-coord &&
+            git apply "$GITHUB_WORKSPACE/experiments/region-loss/edge-slot.patch" &&
+            go build -o "$GITHUB_WORKSPACE/bin/kine-coord-slot" ./cmd/kine-coord)
           cp ../src/target/release/{coordd,coord-harness} bin/
           (cd experiments/region-loss/tool && CGO_ENABLED=0 go build -o "$GITHUB_WORKSPACE/bin/tool" .)
           get() { curl -sSfL --retry 3 "$1" -o "$2"; }
@@ -62,15 +68,24 @@ jobs:
       max-parallel: 10 # others use this account's runners
       matrix:
         include:
-          - { name: beat3-tuplesky-one, args: "--mode one --beat 3 --fault none --nodes 3000 --pods 600" }
-          - { name: beat3-tuplesky-split, args: "--mode split --beat 3 --fault none --nodes 3000 --pods 600" }
-          - { name: kill-tuplesky-one, args: "--mode one --after 300 --nodes 3000 --pods 600" }
-          - { name: kill-tuplesky-split, args: "--mode split --after 300 --nodes 3000 --pods 600" }
-          - { name: cut-split, args: "--mode split --fault cut --after 300 --nodes 3000 --pods 600" }
-          - { name: qps20-split, args: "--mode split --qps 20 --after 400 --nodes 3000 --pods 600" }
-          - { name: fast-split, args: "--mode split --after 300 --coordd coordd --timers 1500/300/300 --nodes 3000 --pods 600" }
-          - { name: fast-local, args: "--mode local --hold 3 --after 300 --coordd coordd --timers 1500/300/300 --nodes 3000 --pods 600" }
-          - { name: kill-etcd-one, args: "--store etcd --mode one --after 300 --nodes 3000 --pods 600" }
+          - { name: beat3-split-main-1, edge: main, args: "--mode split --beat 3 --fault none --nodes 3000 --pods 600" }
+          - { name: beat3-split-renew-1, edge: renew, args: "--mode split --beat 3 --fault none --nodes 3000 --pods 600" }
+          - { name: beat3-split-slot-1, edge: slot, args: "--mode split --beat 3 --fault none --nodes 3000 --pods 600" }
+          - { name: beat3-split-main-2, edge: main, args: "--mode split --beat 3 --fault none --nodes 3000 --pods 600" }
+          - { name: beat3-split-renew-2, edge: renew, args: "--mode split --beat 3 --fault none --nodes 3000 --pods 600" }
+          - { name: beat3-split-slot-2, edge: slot, args: "--mode split --beat 3 --fault none --nodes 3000 --pods 600" }
+          - { name: beat3-split-main-3, edge: main, args: "--mode split --beat 3 --fault none --nodes 3000 --pods 600" }
+          - { name: beat3-split-renew-3, edge: renew, args: "--mode split --beat 3 --fault none --nodes 3000 --pods 600" }
+          - { name: beat3-split-slot-3, edge: slot, args: "--mode split --beat 3 --fault none --nodes 3000 --pods 600" }
+          - { name: beat5-split-main, edge: main, args: "--mode split --beat 5 --fault none --nodes 3000 --pods 600" }
+          - { name: beat3-one-main, edge: main, args: "--mode one --beat 3 --fault none --nodes 3000 --pods 600" }
+          - { name: beat5-split-renew, edge: renew, args: "--mode split --beat 5 --fault none --nodes 3000 --pods 600" }
+          - { name: beat3-one-renew, edge: renew, args: "--mode one --beat 3 --fault none --nodes 3000 --pods 600" }
+          - { name: beat5-split-slot, edge: slot, args: "--mode split --beat 5 --fault none --nodes 3000 --pods 600" }
+          - { name: beat3-one-slot, edge: slot, args: "--mode one --beat 3 --fault none --nodes 3000 --pods 600" }
+          - { name: kill-one-slot, edge: slot, args: "--mode one --nodes 3000 --pods 600" }
+          - { name: kill-split-slot, edge: slot, args: "--mode split --nodes 3000 --pods 600" }
+          - { name: cut-split-slot, edge: slot, args: "--mode split --fault cut --nodes 3000 --pods 600" }
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -81,7 +96,7 @@ jobs:
             sudo apt-get update -q && sudo apt-get install -yq "linux-modules-extra-$(uname -r)"
             sudo modprobe -a sch_prio sch_netem cls_u32
           }
-          lscpu | grep 'Model name'; tar xzf bin.tgz
+          lscpu | grep 'Model name'; tar xzf bin.tgz; cp bin/kine-coord-${{ matrix.edge }} bin/kine-coord
       - name: Run
         run: sudo python3 -u experiments/region-loss/demo.py --bin bin --out out ${{ matrix.args }}
       - name: Keep
