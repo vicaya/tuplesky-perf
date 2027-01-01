@@ -1015,3 +1015,50 @@ fn a_read_at_a_revision_loads_its_page_and_counts_the_rest() {
         Err(coord_storage::ViewBuildError::BudgetExceeded)
     );
 }
+
+#[test]
+fn throwaway_random_commands_come_back_from_their_facts() {
+    for seed in 0..24u64 {
+        let mut x = 0x9e37_79b9_7f4a_7c15u64.wrapping_mul(seed + 1) | 1;
+        let mut r = move |n: u64| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; (x >> 11) % n };
+        let mut applier = applier(ModelEngine::new());
+        let mut kv = 0u64;
+        let mut last = std::collections::BTreeMap::new();
+        for seq in 1..=600u64 {
+            let key = |r: &mut dyn FnMut(u64) -> u64| format!("k{}", r(6)).into_bytes();
+            let value = |r: &mut dyn FnMut(u64) -> u64| vec![r(3) as u8; [0, 3, 300][r(3) as usize]];
+            let lease = |r: &mut dyn FnMut(u64) -> u64| LeaseId([r(3) as u8 + 1; 16]);
+            let a_put = |r: &mut dyn FnMut(u64) -> u64| PutOp { key: key(r), value: value(r), lease: (r(8) == 0).then(|| lease(r)), prev_kv: r(6) == 0 };
+            let branch = |r: &mut dyn FnMut(u64) -> u64| -> Vec<BranchOp> { (0..r(4)).map(|_| match r(8) {
+                0 => BranchOp::DeleteRange(DeleteRangeOp { range: KeyRange::exact(key(r)), prev_kv: r(2) == 0 }),
+                1 => BranchOp::Range(range(b"k0", b"k9", 3, false)),
+                _ => BranchOp::Put(a_put(r)) }).collect() };
+            let k = key(&mut r);
+            let expected = if r(4) == 0 { r(kv + 1) } else { last.get(&k).copied().unwrap_or(0) };
+            let ttl = if r(5) == 0 { 30 } else { 0 };
+            let bound = (ttl > 0).then(|| { let mut b = [0u8; 16]; b[..8].copy_from_slice(&seq.to_be_bytes()); b[15] = 9; LeaseId(b) });
+            let op = match r(20) {
+                0..=3 => CanonicalOperation::Put(a_put(&mut r)),
+                4..=8 => CanonicalOperation::Txn(TxnOp { compares: vec![Compare { key: k.clone(), target: CompareTarget::ModRevision, result: CompareResult::Equal, operand: CompareOperand::Counter(expected) }],
+                    success: branch(&mut r), failure: branch(&mut r) }),
+                9..=10 => CanonicalOperation::KineCreate(KineCreateOp { key: k.clone(), value: value(&mut r), ttl_seconds: ttl, binding: bound }),
+                11..=15 => CanonicalOperation::KineUpdate(KineUpdateOp { key: k.clone(), value: value(&mut r), expected_mod_revision: KvRevision::new(expected).unwrap(), ttl_seconds: ttl, binding: bound }),
+                16 => CanonicalOperation::KineDelete(KineDeleteOp { key: k.clone(), expected_mod_revision: None }),
+                17 => CanonicalOperation::LeaseGrant { lease_id: lease(&mut r), ttl_seconds: 60 },
+                18 => CanonicalOperation::LeaseRevoke { lease_id: lease(&mut r) },
+                _ => CanonicalOperation::Range(range(b"k0", b"k9", 0, false)),
+            };
+            let request = req(op);
+            if CommandId::derive(&retry_key(seq), &request).is_err() { continue; }
+            let (command, record) = payload(seq, &request);
+            let done = applier.apply_staged(command, &record).unwrap();
+            if let Some(at) = done.revision { kv = at.get(); let _ = last.insert(k, kv); }
+            // What the compares and updates expect: the keys' real revisions.
+            let gated = applier.store().reader().snapshot().unwrap();
+            for i in 0..6 { let k = format!("k{i}").into_bytes();
+                use coord_store_api::engine::OrderedRead as _;
+                match gated.view().get(coord_store_api::registry::Collection::KvCurrentV1.id(), &coord_storage::codecs::current_key(&NS, &k)).unwrap() {
+                    Some(row) => { last.insert(k, coord_storage::codecs::decode_current(&row).unwrap().mod_revision.get()); } None => { last.remove(&k); } } }
+        }
+    }
+}

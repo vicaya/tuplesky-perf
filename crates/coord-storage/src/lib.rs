@@ -126,6 +126,7 @@ pub mod journaled;
 pub mod kv_index;
 pub mod latency;
 pub mod lowering;
+mod facts;
 pub mod materialize;
 pub mod persistence;
 pub mod pipeline;

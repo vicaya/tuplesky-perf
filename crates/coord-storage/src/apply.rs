@@ -1478,6 +1478,7 @@ impl<P: Persistence> Applier<P> {
                 .map_err(ApplyError::Plan)?,
                 Err(e) => return Err(ApplyError::View(e)),
             };
+            crate::facts::other();
             drop(gated);
             let barrier = self.alloc.allocate();
             // The retry binding rides in the same batch as whatever the
@@ -1795,6 +1796,7 @@ impl<P: Persistence> Applier<P> {
                 // An engine failure is this node's, not the request's.
                 Err(e) => return Err(ApplyError::View(e)),
             };
+            crate::facts::check(gated.view(), namespace, &request.operation, &planned, binding);
             drop(gated);
             let barrier = self.alloc.allocate();
             let (planned, landed) =
