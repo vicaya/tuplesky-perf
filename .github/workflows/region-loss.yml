@@ -1,0 +1,102 @@
+name: Region loss
+
+# An experiment: a Kubernetes control plane over three emulated regions, with leases and
+# events apart from real objects or not, that loses a region (experiments/region-loss).
+on:
+  push:
+    branches: [claude/trusting-albattani-tn3ca2]
+    paths: [.github/workflows/region-loss.yml]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  SOURCE: f328ed25 # claude/trusting-albattani-tn3ca2 of tuplesky/tuplesky
+  K3S: v1.34.2+k3s1
+  KUBE: v1.34.2
+  KWOK: v0.7.0
+  ETCD: v3.6.6
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: Build
+        run: |
+          mkdir bin
+          git clone -q --filter=blob:none https://github.com/tuplesky/tuplesky ../src && git -C ../src checkout -q "$SOURCE"
+          (cd ../src && git apply "$GITHUB_WORKSPACE/experiments/region-loss/failover-timers.patch" &&
+            cargo build --locked --release -p coordd -p coord-harness &&
+            cd adapters/kine && go build -o "$GITHUB_WORKSPACE/bin/kine-coord" ./cmd/kine-coord)
+          cp ../src/target/release/{coordd,coord-harness} bin/
+          (cd experiments/region-loss/tool && CGO_ENABLED=0 go build -o "$GITHUB_WORKSPACE/bin/tool" .)
+          get() { curl -sSfL --retry 3 "$1" -o "$2"; }
+          get "https://github.com/k3s-io/k3s/releases/download/${K3S/+/%2B}/k3s" bin/k3s
+          get "https://github.com/k3s-io/k3s/releases/download/${K3S/+/%2B}/sha256sum-amd64.txt" k3s.sum
+          grep ' k3s$' k3s.sum | (cd bin && sha256sum -c)
+          for b in kubectl kube-controller-manager kube-scheduler; do
+            get "https://dl.k8s.io/release/$KUBE/bin/linux/amd64/$b" bin/$b
+            echo "$(curl -sSfL "https://dl.k8s.io/release/$KUBE/bin/linux/amd64/$b.sha256")  bin/$b" | sha256sum -c
+          done
+          get "https://github.com/kubernetes-sigs/kwok/releases/download/$KWOK/kwok-linux-amd64" bin/kwok
+          get "https://github.com/etcd-io/etcd/releases/download/$ETCD/etcd-$ETCD-linux-amd64.tar.gz" etcd.tgz
+          curl -sSfL "https://github.com/etcd-io/etcd/releases/download/$ETCD/SHA256SUMS" | grep "etcd-$ETCD-linux-amd64.tar.gz" | sed 's/ .*/  etcd.tgz/' | sha256sum -c
+          tar xzf etcd.tgz -C bin --strip-components 1 --no-same-owner "etcd-$ETCD-linux-amd64/etcd" "etcd-$ETCD-linux-amd64/etcdctl"
+          chmod +x bin/* && strip bin/{coordd,coord-harness} && tar czf bin.tgz bin && ls -l bin
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with: { name: bin, path: bin.tgz, retention-days: 7 }
+
+  measure:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      max-parallel: 10 # others use this account's runners
+      matrix:
+        include:
+          - { name: kill-etcd-one-1, args: "--store etcd --mode one --nodes 3000 --pods 600" }
+          - { name: kill-etcd-split-1, args: "--store etcd --mode split --nodes 3000 --pods 600" }
+          - { name: kill-tuplesky-one-1, args: "--store tuplesky --mode one --nodes 3000 --pods 600" }
+          - { name: kill-tuplesky-split-1, args: "--store tuplesky --mode split --nodes 3000 --pods 600" }
+          - { name: kill-tuplesky-local-1, args: "--store tuplesky --mode local --nodes 3000 --pods 600" }
+          - { name: kill-tuplesky-cold-1, args: "--store tuplesky --mode cold --nodes 3000 --pods 600" }
+          - { name: fast-split-1, args: "--mode split --nodes 3000 --pods 600 --timers 1500/300/300" }
+          - { name: fast-local-1, args: "--mode local --nodes 3000 --pods 600 --timers 1500/300/300 --hold 3" }
+          - { name: kill-etcd-one-2, args: "--store etcd --mode one --nodes 3000 --pods 600" }
+          - { name: kill-etcd-split-2, args: "--store etcd --mode split --nodes 3000 --pods 600" }
+          - { name: kill-tuplesky-one-2, args: "--store tuplesky --mode one --nodes 3000 --pods 600" }
+          - { name: kill-tuplesky-split-2, args: "--store tuplesky --mode split --nodes 3000 --pods 600" }
+          - { name: kill-tuplesky-local-2, args: "--store tuplesky --mode local --nodes 3000 --pods 600" }
+          - { name: kill-tuplesky-cold-2, args: "--store tuplesky --mode cold --nodes 3000 --pods 600" }
+          - { name: fast-split-2, args: "--mode split --nodes 3000 --pods 600 --timers 1500/300/300" }
+          - { name: fast-local-2, args: "--mode local --nodes 3000 --pods 600 --timers 1500/300/300 --hold 3" }
+          - { name: cut-split, args: "--mode split --nodes 3000 --pods 600 --fault cut" }
+          - { name: cut-local, args: "--mode local --nodes 3000 --pods 600 --fault cut" }
+          - { name: defaults-split, args: "--mode split --nodes 3000 --pods 1500 --grace 50 --tolerate 300 --evict 0.1 --after 600" }
+          - { name: slow-evict-split, args: "--mode split --nodes 3000 --pods 1500 --evict 0.1 --after 300" }
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with: { name: bin }
+      - name: Netem
+        run: |
+          sudo modprobe -a sch_prio sch_netem cls_u32 || {
+            sudo apt-get update -q && sudo apt-get install -yq "linux-modules-extra-$(uname -r)"
+            sudo modprobe -a sch_prio sch_netem cls_u32
+          }
+          lscpu | grep 'Model name'; tar xzf bin.tgz
+      - name: Run
+        run: sudo python3 -u experiments/region-loss/demo.py --bin bin --out out ${{ matrix.args }}
+      - name: Keep
+        if: always()
+        run: sudo rm -rf out/data && sudo chown -R "$USER" out && gzip -q out/*.log || true
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with: { name: "${{ matrix.name }}", path: out, retention-days: 14 }
