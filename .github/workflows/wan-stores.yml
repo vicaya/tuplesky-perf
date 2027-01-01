@@ -27,8 +27,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        order: [0, 1]
-        stores: [disk, memory]
+        order: [0, 2, 4, 6]
+        stores: [disk]
         cell:
           - { rtt: "70/80/140", value: 16384 }
     steps:
@@ -44,7 +44,7 @@ jobs:
           df -h /dev/shm; mkdir -p probe && dd if=/dev/zero of=probe/f bs=16k count=4000 oflag=dsync 2>&1 | tail -1; dd if=/dev/zero of=probe/f bs=1M count=1500 oflag=direct 2>&1 | tail -1; rm -r probe
           lscpu | grep 'Model name'; tar xzf bin.tgz
       - name: Measure
-        run: sudo WAN_STORES=${{ matrix.stores == 'memory' && '/dev/shm' || format('{0}/out', github.workspace) }} python3 -u experiments/wan/wan.py --bin bin --out out --rtt '${{ matrix.cell.rtt }}' --order ${{ matrix.order }} --value-bytes ${{ matrix.cell.value }} --systems v-before,v-drop,v-main,quepaxa,etcd --only warm,all-100,all-300
+        run: sudo WAN_STORES=${{ matrix.stores == 'memory' && '/dev/shm' || format('{0}/out', github.workspace) }} python3 -u experiments/wan/wan.py --bin bin --out out --rtt '${{ matrix.cell.rtt }}' --order ${{ matrix.order }} --value-bytes ${{ matrix.cell.value }} --systems v-drop,v-main --only warm,all-100,all-300
       - name: Results
         if: always()
         run: sudo chown -R "$USER" out && cat out/results.jsonl; grep -h experiment out/v-*.log | sort | uniq -c | sort -n | tail -40

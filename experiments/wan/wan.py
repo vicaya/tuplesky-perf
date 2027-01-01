@@ -170,10 +170,15 @@ class TupleSky:
         sh(f"{BIN}/coord-harness provision --dir {d} --hosts {hosts}")
         self.nodes = [spawn(i, [f"{BIN}/coord-harness", "start", "--dir", d, "--node", str(i + 1), "--coordd",
             f"{BIN}/{self.coordd}", "--init"], f"{self.name}-{i}", self.env) for i in range(3)]
+        began = time.time()
         for _ in range(60):
             time.sleep(1)
             if all("harness node-ready" in open(f"{OUT}/{self.name}-{i}.log").read() for i in range(3)):
+                log(f"{self.name} ready in {time.time() - began:.0f} s")
                 return
+        for i in range(3):
+            print(f"-- node {i + 1}\n" + sh(f"tail -n 25 {d}/n{i + 1}/coordd.log | cut -c1-500", False))
+        print(sh("df -h . ; cat /proc/pressure/io; grep -E 'Dirty|Writeback:' /proc/meminfo", False))
         sys.exit("tuplesky: not ready")
     def kill(self, i):
         os.killpg(self.nodes[i].pid, signal.SIGKILL)
