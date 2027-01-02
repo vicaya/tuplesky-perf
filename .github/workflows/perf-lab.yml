@@ -35,47 +35,8 @@ env:
   ROUNDS: ${{ inputs.rounds || '3' }}
 
 jobs:
-  build:
-    name: build ${{ matrix.side }} (${{ matrix.arch }})
-    strategy:
-      fail-fast: false
-      matrix:
-        arch: [x86_64, aarch64]
-        side: [head-pgo]
-    runs-on: ${{ matrix.arch == 'x86_64' && 'ubuntu-24.04' || 'ubuntu-24.04-arm' }}
-    timeout-minutes: 100
-    steps:
-      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
-        with:
-          persist-credentials: false
-          ref: ${{ matrix.side == 'base-pgo' && '15e73fcc55633b1048d04027c0e3f151a404d17a' || github.sha }}
-      - name: Install the exact Rust toolchain from rust-toolchain.toml
-        run: rustup show active-toolchain || rustup toolchain install
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          key: perf-lab-${{ matrix.side }}-${{ matrix.arch }}
-      - name: Build
-        run: |
-          mkdir -p "$RUNNER_TEMP/bin"
-          if true; then
-            scripts/build/pgo.sh "$RUNNER_TEMP/bin"
-          else
-            cargo build --locked --release -p coordd
-            cp target/release/coordd "$RUNNER_TEMP/bin/"
-          fi
-          cargo build --locked --release -p coord-harness -p coord-wan-bench
-          cp target/release/{coord-harness,coord-wan-bench} "$RUNNER_TEMP/bin/"
-          strip --strip-debug "$RUNNER_TEMP"/bin/coord*[!a]
-          ls -l "$RUNNER_TEMP/bin"
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: perf-lab-bin-${{ matrix.side }}-${{ matrix.arch }}
-          path: ${{ runner.temp }}/bin
-          retention-days: 7
-
   measure:
     name: ${{ matrix.limit }} (${{ matrix.arch }} ${{ matrix.shard }})
-    needs: build
     strategy:
       fail-fast: false
       # GitHub gives an x86_64 job an Intel or an AMD machine, and does not
@@ -83,16 +44,7 @@ jobs:
       matrix:
         arch: [x86_64]
         limit: [writes]
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
-        include:
-          - { arch: x86_64, limit: latency, shard: 1 }
-          - { arch: x86_64, limit: latency, shard: 2 }
-          - { arch: x86_64, limit: latency, shard: 3 }
-          - { arch: x86_64, limit: latency, shard: 4 }
-          - { arch: x86_64, limit: latency, shard: 5 }
-          - { arch: x86_64, limit: latency, shard: 6 }
-          - { arch: aarch64, limit: writes, shard: 1 }
-          - { arch: aarch64, limit: latency, shard: 1 }
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30]
     runs-on: ${{ matrix.arch == 'x86_64' && 'ubuntu-24.04' || 'ubuntu-24.04-arm' }}
     timeout-minutes: 100
     steps:
@@ -107,7 +59,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" \
+          gh run download 53245441786 --repo "$GITHUB_REPOSITORY" \
             --pattern 'perf-lab-bin-*-${{ matrix.arch }}' --dir "$RUNNER_TEMP/bin"
       - name: Fetch etcd and build its client
         run: |
@@ -137,6 +89,7 @@ jobs:
           python3 scripts/ci/disk_probe.py "$RUNNER_TEMP" || true
       - name: Measure
         run: |
+          [[ $MODEL == *9V45* ]] || exit 0
           bin=$RUNNER_TEMP/bin
           lab() { # NAME, then lab.py's arguments
             name=$1; shift
