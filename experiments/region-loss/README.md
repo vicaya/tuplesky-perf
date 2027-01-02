@@ -103,13 +103,23 @@ says otherwise. "Started" means that all 3,000 nodes were ready within 180 s.
 | tuplesky/tuplesky 0883d162, by frame (the default since its #541) | 5 of 5 started | 0 of 2 | 0 of 3 |
 | the same, keeping frames that come early (c5572ee6 of its #531) | | 2 of 2, and one of them stood still for minutes after the region was lost | 0 of 2 |
 | 3d7d8742, by command (the default before) | | 2 of 2 | 2 of 2 |
+| ffdd26bc of `claude/fix-quic-wan-limits`, by frame: a late frame is not a lost one | 2 of 2 | 3 of 3 | 3 of 3 |
 
 Runs 53222040720 and 53223526275. The edge makes no difference: two of the five that did not start had
 the one of its #544, and three had `main`'s. In run 53220883831, also by frame, ten more with losses
 of 1 to 10% or in bursts did not start either, seven of them with `--election 1500/300`. There a link lost in a burst cost an election with the short timers, and the
 campaign hung for 16 s.
 
-No acknowledged write was lost where that was checked. In one run by command at 1%, the check in
+The last row is run 53234635555. All eight runs went on without region a, and lost no acknowledged
+write. An object write's median before the fault, and the longest pause after it:
+
+| loss | from a / b / c, ms | pause in b, s | pause in c, s |
+|---|---|---|---|
+| none | 80 to 97 / 152 to 174 / 162 to 183 | 8, 9 | 13, 14 |
+| 0.1% | 81 to 89 / 155 to 165 / 164 to 175 | 8, 9, 9 | 13, 13, 14 |
+| 1% | 92 to 94 / 167 to 170 / 179 to 181 | 11, 11, 12 | 15, 16, 23 |
+
+In the other rows no acknowledged write was lost where that was checked. In one run by command at 1%, the check in
 region c gave no result.
 
 Simulated: the nodes, the pods and the distance. One machine runs everything, so CPU figures

@@ -62,14 +62,9 @@ jobs:
       max-parallel: 10 # others use this account's runners
       matrix:
         include:
-          - { name: late-loss1-1, voters: late, env: "", args: "--mode one --nodes 3000 --pods 600 --after 60 --loss 1%" }
-          - { name: late-loss1-2, voters: late, env: "", args: "--mode one --nodes 3000 --pods 600 --after 60 --loss 1%" }
-          - { name: late-loss1-3, voters: late, env: "", args: "--mode one --nodes 3000 --pods 600 --after 60 --loss 1%" }
-          - { name: late-loss01-1, voters: late, env: "", args: "--mode one --nodes 3000 --pods 600 --after 60 --loss 0.1%" }
-          - { name: late-loss01-2, voters: late, env: "", args: "--mode one --nodes 3000 --pods 600 --after 60 --loss 0.1%" }
-          - { name: late-loss01-3, voters: late, env: "", args: "--mode one --nodes 3000 --pods 600 --after 60 --loss 0.1%" }
-          - { name: late-loss0-1, voters: late, env: "", args: "--mode one --nodes 3000 --pods 600 --after 60" }
-          - { name: late-loss0-2, voters: late, env: "", args: "--mode one --nodes 3000 --pods 600 --after 60" }
+          - { name: long-loss1-1, voters: late, env: "", args: "--mode one --nodes 3000 --pods 600 --after 200 --loss 1%" }
+          - { name: long-loss1-2, voters: late, env: "", args: "--mode one --nodes 3000 --pods 600 --after 200 --loss 1%" }
+          - { name: long-loss01-1, voters: late, env: "", args: "--mode one --nodes 3000 --pods 600 --after 200 --loss 0.1%" }
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
