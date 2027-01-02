@@ -738,6 +738,7 @@ out=${GITHUB_ENV:-/dev/stdout}
   echo "PROFILE=$profile"
   echo "PROFILE_SUFFIX=, $profile"
   echo "COORD_HARNESS_JOURNAL_PROFILE=$profile"
+  echo "COORD_HARNESS_EXECUTION_RECORDS=facts"
   echo "COORD_HARNESS_CHECKPOINT_AFTER_RECORDS=$checkpoint"
   echo "ADMISSION_RATE=$admission"
   echo "COORD_HARNESS_MAX_ADMITTED_PER_SECOND=$admission"
