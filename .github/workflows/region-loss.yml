@@ -16,7 +16,8 @@ concurrency:
 
 env:
   VOTERS: 9ec75728 # claude/election-timer-settings of tuplesky/tuplesky
-  EDGE: 8279b7c5 # claude/fix-edge-abandoned-requests, the same
+  EDGE: 8279b7c5 # claude/fix-edge-abandoned-requests, the same: the edge "new"
+  MAIN: 0883d162 # its main: the edge "main"
   K3S: v1.34.2+k3s1
   KUBE: v1.34.2
   KWOK: v0.7.0
@@ -34,6 +35,7 @@ jobs:
           git clone -q --filter=blob:none https://github.com/tuplesky/tuplesky ../src && git -C ../src checkout -q "$EDGE"
           x=$GITHUB_WORKSPACE/experiments/region-loss out=$GITHUB_WORKSPACE/bin
           (cd ../src && (cd adapters/kine && go build -o "$out/kine-coord-new" ./cmd/kine-coord) &&
+            git checkout -q "$MAIN" && (cd adapters/kine && go build -o "$out/kine-coord-main" ./cmd/kine-coord) &&
             git checkout -q "$VOTERS" && git apply "$x/harness-times.patch" &&
             cargo build --locked --release -p coordd -p coord-harness)
           cp ../src/target/release/{coordd,coord-harness} bin/
@@ -63,16 +65,16 @@ jobs:
       max-parallel: 10 # others use this account's runners
       matrix:
         include:
-          - { name: fast-loss1-1, edge: new, env: "", args: "--mode one --nodes 3000 --pods 600 --after 100 --election 1500/300 --loss 1%" }
-          - { name: fast-loss1-2, edge: new, env: "", args: "--mode one --nodes 3000 --pods 600 --after 100 --election 1500/300 --loss 1%" }
-          - { name: fast-loss5, edge: new, env: "", args: "--mode one --nodes 3000 --pods 600 --after 100 --election 1500/300 --loss 5%" }
-          - { name: default-loss1, edge: new, env: "", args: "--mode one --nodes 3000 --pods 600 --after 100 --loss 1%" }
-          - { name: calm-fast-loss1, edge: new, env: "", args: "--mode one --nodes 3000 --pods 600 --fault none --after 300 --election 1500/300 --loss 1%" }
-          - { name: calm-fast-loss5, edge: new, env: "", args: "--mode one --nodes 3000 --pods 600 --fault none --after 300 --election 1500/300 --loss 5%" }
-          - { name: calm-fast-loss10, edge: new, env: "", args: "--mode one --nodes 3000 --pods 600 --fault none --after 300 --election 1500/300 --loss 10%" }
-          - { name: calm-fast-burst, edge: new, env: "", args: "--mode one --nodes 3000 --pods 600 --fault none --after 300 --election 1500/300 --loss gemodel,0.1%,5%" }
-          - { name: calm-default-loss10, edge: new, env: "", args: "--mode one --nodes 3000 --pods 600 --fault none --after 300 --loss 10%" }
-          - { name: calm-default-burst, edge: new, env: "", args: "--mode one --nodes 3000 --pods 600 --fault none --after 300 --loss gemodel,0.1%,5%" }
+          - { name: new-1, edge: new, env: "", args: "--mode one --nodes 3000 --pods 600 --after 60" }
+          - { name: new-2, edge: new, env: "", args: "--mode one --nodes 3000 --pods 600 --after 60" }
+          - { name: main-1, edge: main, env: "", args: "--mode one --nodes 3000 --pods 600 --after 60" }
+          - { name: new-fast-1, edge: new, env: "", args: "--mode one --nodes 3000 --pods 600 --after 60 --election 1500/300" }
+          - { name: new-fast-2, edge: new, env: "", args: "--mode one --nodes 3000 --pods 600 --after 60 --election 1500/300" }
+          - { name: main-loss1-1, edge: main, env: "", args: "--mode one --nodes 3000 --pods 600 --after 60 --loss 1%" }
+          - { name: main-loss1-2, edge: main, env: "", args: "--mode one --nodes 3000 --pods 600 --after 60 --loss 1%" }
+          - { name: new-loss1, edge: new, env: "", args: "--mode one --nodes 3000 --pods 600 --after 60 --loss 1%" }
+          - { name: main-loss01, edge: main, env: "", args: "--mode one --nodes 3000 --pods 600 --after 60 --loss 0.1%" }
+          - { name: new-loss01, edge: new, env: "", args: "--mode one --nodes 3000 --pods 600 --after 60 --loss 0.1%" }
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
