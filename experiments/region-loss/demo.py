@@ -35,6 +35,8 @@ P.add_argument("--elect", default="15/10/2", help="the controllers' lease, renew
 P.add_argument("--qps", type=int, default=1000, help="API calls a second that the controllers may make; Kubernetes' default is 20")
 P.add_argument("--lead", action="store_true", help="local: a site that takes over asks its voter to lead the store")
 P.add_argument("--coordd", default="coordd")
+P.add_argument("--loss", default="", help="what netem loses between regions, with commas for blanks: 1%%, or gemodel,0.1%%,5%%")
+P.add_argument("--election", default="", help="link timeout/patience of our voters in ms, as [election] in their configuration")
 P.add_argument("--timers", default="", help="idle/keep-alive/patience of our voters in ms; needs the experiment's coordd")
 P.add_argument("--hold", type=float, default=10, help="local: how long a site may run without renewing the site lease")
 A = P.parse_args()
@@ -81,7 +83,7 @@ def net_up():
         t = f"ip netns exec wan{i} tc"
         sh(f"{t} qdisc add dev eth0 root handle 1: prio bands 4 priomap {'0 ' * 16}")
         for n, j in enumerate(j for j in range(3) if j != i):
-            sh(f"{t} qdisc add dev eth0 parent 1:{n + 2} handle {n + 2}0: netem delay {RTT[min(i, j), max(i, j)] / 2}ms limit 100000")
+            sh(f"{t} qdisc add dev eth0 parent 1:{n + 2} handle {n + 2}0: netem delay {RTT[min(i, j), max(i, j)] / 2}ms {"loss " + A.loss.replace(",", " ") if A.loss else ""} limit 100000")
             sh(f"{t} filter add dev eth0 protocol ip parent 1: prio 1 u32 match ip dst {IP[j]}/32 flowid 1:{n + 2}")
     for i, j in RTT if shutil.which("ping") else ():
         log(f"ping {SITE[i]}-{SITE[j]}:", sh(f"ip netns exec wan{i} ping -c 3 -i 0.2 -q {IP[j]}").strip().splitlines()[-1])
@@ -132,6 +134,10 @@ class TupleSky:
     def start(s):
         hosts = ",".join(f"n{i + 1}={IP[i]}:{s.api}:{s.peer}" for i in range(3))
         sh(f"{BIN}/coord-harness provision --dir {s.dir} --hosts {hosts} --issuer-listen 127.0.0.1:{s.sts} --edge-host 127.0.0.1 --edge-port {s.edge}")
+        for i in range(3) if A.election else ():
+            link, patience = A.election.split("/")
+            with open(f"{s.dir}/n{i + 1}/coordd.toml", "a") as f:
+                f.write(f"\n[election]\nlink_timeout_millis = {link}\npatience_millis = {patience}\n")
         for i in range(3):
             spawn(i, [f"{BIN}/coord-harness", "start", "--dir", s.dir, "--node", i + 1, "--coordd", f"{BIN}/{A.coordd}", "--init"], f"voter-{s.name}",
                   dict(zip(("COORDD_IDLE_MS", "COORDD_KEEP_ALIVE_MS", "COORDD_PATIENCE_MS"), A.timers.split("/") if A.timers else ())))
@@ -344,7 +350,7 @@ def main():
     u1, o1 = usage(), store_ops(active)
     t1 = u1["t"] - 1 # not the writes that the fault catches
     span = u1["t"] - u0["t"]
-    res = dict(mode=A.mode, store=A.store, rtt=A.rtt, nodes=A.nodes, pods=A.pods, fault=A.fault, grace=A.grace, tolerate=A.tolerate, evict=A.evict, beat=A.beat, hold=A.hold, elect=A.elect, timers=A.timers, qps=A.qps, lead=A.lead)
+    res = dict(mode=A.mode, store=A.store, rtt=A.rtt, nodes=A.nodes, pods=A.pods, fault=A.fault, grace=A.grace, tolerate=A.tolerate, evict=A.evict, beat=A.beat, hold=A.hold, elect=A.elect, timers=A.timers, election=A.election, loss=A.loss, qps=A.qps, lead=A.lead)
     res["writes_per_s"] = {k: round((v - o0[k]) / span, 1) for k, v in o1.most_common() if (v - o0[k]) / span >= 0.05}
     res["cpu_cores"] = {k: round((u1["cpu"][k] - u0["cpu"][k]) / span, 3) for k in u1["cpu"]}
     res["disk_KBps"] = {k: round((u1["disk"][k] - u0["disk"][k]) / span / 1e3, 1) for k in u1["disk"] if u1["disk"][k] - u0["disk"][k] > 1000}

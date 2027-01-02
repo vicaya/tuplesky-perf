@@ -1,0 +1,17 @@
+diff --git a/crates/coord-harness/src/run.rs b/crates/coord-harness/src/run.rs
+index 435d7587..821f6a26 100644
+--- a/crates/coord-harness/src/run.rs
++++ b/crates/coord-harness/src/run.rs
+@@ -383,7 +383,11 @@ pub fn start_node(
+     // daemon said things.
+     std::thread::spawn(move || {
+         for line in collected {
+-            let _ = writeln!(sink, "{line}");
++            // Experiment: when it was said.
++            let at = std::time::SystemTime::now()
++                .duration_since(std::time::UNIX_EPOCH)
++                .map_or(0, |t| t.as_millis());
++            let _ = writeln!(sink, "{at} {line}");
+         }
+     });
+ 
