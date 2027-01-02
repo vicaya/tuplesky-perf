@@ -105,9 +105,8 @@ says otherwise. "Started" means that all 3,000 nodes were ready within 180 s.
 | 3d7d8742, by command (the default before) | | 2 of 2 | 2 of 2 |
 
 Runs 53222040720 and 53223526275. The edge makes no difference: two of the five that did not start had
-the one of its #544, and three had `main`'s. In run 53220883831, also by frame, nine more with losses
-of 1 to 10% or in bursts, and one more at 1%, did not start either, seven of them with
-`--election 1500/300`. There a link lost in a burst cost an election with the short timers, and the
+the one of its #544, and three had `main`'s. In run 53220883831, also by frame, ten more with losses
+of 1 to 10% or in bursts did not start either, seven of them with `--election 1500/300`. There a link lost in a burst cost an election with the short timers, and the
 campaign hung for 16 s.
 
 No acknowledged write was lost where that was checked. In one run by command at 1%, the check in
