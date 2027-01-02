@@ -16,7 +16,7 @@ concurrency:
 
 env:
   MAIN: 0883d162 # of tuplesky/tuplesky: new domains decide by frame (its pull request 541)
-  BEFORE: 3d7d8742 # its main before that: by command
+  LATE: ffdd26bc # its branch claude/fix-quic-wan-limits: a late frame is not a lost one
   K3S: v1.34.2+k3s1
   KUBE: v1.34.2
   KWOK: v0.7.0
@@ -35,7 +35,7 @@ jobs:
           x=$GITHUB_WORKSPACE/experiments/region-loss out=$GITHUB_WORKSPACE/bin
           (cd ../src && (cd adapters/kine && go build -o "$out/kine-coord" ./cmd/kine-coord) && git apply "$x/harness-times.patch"
             voters() { cargo build --locked --release -p coordd -p coord-harness && for b in coordd coord-harness; do cp target/release/$b "$out/$b-$1"; done; }
-            git apply "$x/early-frames.patch" && voters early && git checkout -q -f "$BEFORE" && git apply "$x/harness-times.patch" && voters command)
+            git checkout -q -f "$LATE" && git apply "$x/harness-times.patch" && voters late)
           (cd experiments/region-loss/tool && CGO_ENABLED=0 go build -o "$GITHUB_WORKSPACE/bin/tool" .)
           get() { curl -sSfL --retry 3 "$1" -o "$2"; }
           get "https://github.com/k3s-io/k3s/releases/download/${K3S/+/%2B}/k3s" bin/k3s
@@ -62,14 +62,14 @@ jobs:
       max-parallel: 10 # others use this account's runners
       matrix:
         include:
-          - { name: early-loss1-1, voters: early, env: "", args: "--mode one --nodes 3000 --pods 600 --after 60 --loss 1%" }
-          - { name: early-loss1-2, voters: early, env: "", args: "--mode one --nodes 3000 --pods 600 --after 60 --loss 1%" }
-          - { name: early-loss01-1, voters: early, env: "", args: "--mode one --nodes 3000 --pods 600 --after 60 --loss 0.1%" }
-          - { name: early-loss01-2, voters: early, env: "", args: "--mode one --nodes 3000 --pods 600 --after 60 --loss 0.1%" }
-          - { name: command-loss1-1, voters: command, env: "", args: "--mode one --nodes 3000 --pods 600 --after 60 --loss 1%" }
-          - { name: command-loss1-2, voters: command, env: "", args: "--mode one --nodes 3000 --pods 600 --after 60 --loss 1%" }
-          - { name: command-loss01-1, voters: command, env: "", args: "--mode one --nodes 3000 --pods 600 --after 60 --loss 0.1%" }
-          - { name: command-loss01-2, voters: command, env: "", args: "--mode one --nodes 3000 --pods 600 --after 60 --loss 0.1%" }
+          - { name: late-loss1-1, voters: late, env: "", args: "--mode one --nodes 3000 --pods 600 --after 60 --loss 1%" }
+          - { name: late-loss1-2, voters: late, env: "", args: "--mode one --nodes 3000 --pods 600 --after 60 --loss 1%" }
+          - { name: late-loss1-3, voters: late, env: "", args: "--mode one --nodes 3000 --pods 600 --after 60 --loss 1%" }
+          - { name: late-loss01-1, voters: late, env: "", args: "--mode one --nodes 3000 --pods 600 --after 60 --loss 0.1%" }
+          - { name: late-loss01-2, voters: late, env: "", args: "--mode one --nodes 3000 --pods 600 --after 60 --loss 0.1%" }
+          - { name: late-loss01-3, voters: late, env: "", args: "--mode one --nodes 3000 --pods 600 --after 60 --loss 0.1%" }
+          - { name: late-loss0-1, voters: late, env: "", args: "--mode one --nodes 3000 --pods 600 --after 60" }
+          - { name: late-loss0-2, voters: late, env: "", args: "--mode one --nodes 3000 --pods 600 --after 60" }
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
