@@ -119,6 +119,11 @@ write. An object write's median before the fault, and the longest pause after it
 | 0.1% | 81 to 89 / 155 to 165 / 164 to 175 | 8, 9, 9 | 13, 13, 14 |
 | 1% | 92 to 94 / 167 to 170 / 179 to 181 | 11, 11, 12 | 15, 16, 23 |
 
+Three more were watched for 200 s after the fault, two at 1% and one at 0.1% (run 53235837127). From a
+minute after it on, a write took 155 to 180 ms from b and 310 to 423 from c at the median, and 5.3 s
+at the longest. No write failed or was lost, and no node of b or c was taken for dead. At the end 431
+to 505 of the 600 pods ran, which is no worse than without a loss, or on etcd, at 3,000 nodes.
+
 In the other rows no acknowledged write was lost where that was checked. In one run by command at 1%, the check in
 region c gave no result.
 
