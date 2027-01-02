@@ -907,7 +907,9 @@ fn main() -> ExitCode {
     // write: a build that can't read that one can't take over its journal.
     let journal_writes = match config.journal.execution_records {
         ExecutionRecords::Rows => coord_types::formats::Format::JournalRecord.current(),
-        ExecutionRecords::Facts => u32::from(coord_journal_api::JOURNAL_RECORD_FORMAT_FACTS),
+        ExecutionRecords::Facts => {
+            u32::from(coord_journal_api::record::JOURNAL_RECORD_FORMAT_FACTS)
+        }
     };
     println!(
         "build schema={} journal={} journal_writes={} shared_checkpoint={} local_checkpoint={} backup={} features={}",
